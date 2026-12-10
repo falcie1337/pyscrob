@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyscrob"
+version = "0.1.0"
+description = "A lightweight UNIX MPRIS Last.fm CLI scrobbler tool"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pylast",
+    "dbus-fast",
+]
+
+[project.scripts]
+scrobble = "pyscrob.cli:main"
