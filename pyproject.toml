@@ -9,9 +9,16 @@ description = "A lightweight UNIX MPRIS Last.fm CLI scrobbler tool"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "pylast",
-    "dbus-fast",
+    "pylast>=7.3.0",
+    "dbus-fast>=5.2.0",
+]
+authors = [
+    {name = "Pedro Emanuel", email = "phatano666@gmail.com"}
+]
+maintainers = [
+    {name = "Pedro Emanuel", email = "phatano666@gmail.com"}
 ]
 
 [project.scripts]
 scrobble = "pyscrob.cli:main"
+pyscrob = "pyscrob.cli:main"
