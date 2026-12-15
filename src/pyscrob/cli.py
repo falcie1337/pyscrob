@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import argparse
 import logging
 from collections.abc import Sequence
@@ -24,8 +25,36 @@ def daemon_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _run_watch() -> None:
+    from pyscrob.models import PlayerSnapshot
+    from pyscrob.mpris import MprisListener
+
+    queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+    listener = MprisListener(queue)
+    await listener.start()
+    print("Watching MPRIS players... (press C-c to stop)")
+
+    try:
+        while True:
+            snap = await queue.get()
+            if snap.track:
+                mins, secs = divmod(int(snap.track.duration_sec), 60)
+                print(
+                    f"[{snap.player_name}] {snap.status.value:7} | "
+                    f"{snap.track.artist} - {snap.track.title} "
+                    f"({mins}:{secs:02d})"
+                        )
+            else:
+                print(f"[{snap.player_name}] {snap.status.value:7} | (no track)")
+    finally:
+        await listener.stop()
+
+
 def watch_cmd(args: argparse.Namespace) -> int:
-    print("Watch: mpris.py not wired yet")
+    try:
+        asyncio.run(_run_watch())
+    except KeyboardInterrupt:
+        print("\nStopped.")
     return 0
 
 
