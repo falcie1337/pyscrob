@@ -6,6 +6,37 @@ import logging
 from collections.abc import Sequence
 
 
+def auth_cmd(args: argparse.Namespace) -> int:
+    import getpass
+    import os
+
+    from pyscrob.scrobbler import DEFAULT_API_KEY, DEFAULT_API_SECRET, authenticate_interactive
+    from pyscrob.storage import Storage
+
+    with Storage() as storage:
+        api_key = (
+            os.environ.get("PYSCROB_API_KEY")
+            or storage.get_kv("lastfm_api_key")
+            or DEFAULT_API_KEY
+            or input("Last.fm API key: ").strip()
+        )
+        api_secret = (
+            os.environ.get("PYSCROB_API_SECRET")
+            or storage.get_kv("lastfm_api_secret")
+            or DEFAULT_API_SECRET
+            or getpass.getpass("Last.fm API secret (hidden): ").strip()
+        )
+
+        session_key = authenticate_interactive(api_key, api_secret)
+
+        if api_key != DEFAULT_API_KEY:
+            storage.set_kv("lastfm_api_key", api_key)
+            storage.set_kv("lastfm_api_secret", api_secret)
+        storage.set_kv("lastfm_session_key", session_key)
+        print("Authenticated! Session saved to pyscrob.db.")
+    return 0
+
+
 def configure_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
