@@ -5,18 +5,11 @@ from enum import StrEnum
 
 
 class PlaybackStatus(StrEnum):
-    """Normalized MPRIS PlaybackStatus values."""
+    """OS-agnostic playback states emitted by any MediaBackend"""
 
     PLAYING = "Playing"
     PAUSED = "Paused"
     STOPPED = "Stopped"
-
-    @classmethod
-    def from_mpris(cls, raw: str | None) -> PlaybackStatus:
-        return _MPRIS_STATUS_MAP.get(raw or "", cls.STOPPED)
-
-
-_MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +20,7 @@ class Track:
     title: str
     album: str = ""
     duration_sec: float = 0.0
-    mpris_track_id: str = ""
+    source_track_id: str = ""
 
     @property
     def is_scrobbleable_metadata(self) -> bool:
@@ -40,7 +33,7 @@ class PlayerSnapshot:
     """Point-in-time state emitted by mpris.py for a specific media player."""
 
     player_name: str  # e.g. "spotify", "mpv", "firefox"
-    bus_name: str     # full D-Bus name, e.g. "org.mpris.MediaPlayer2.spotify"
+    source_id: str     # full D-Bus name, e.g. "org.mpris.MediaPlayer2.spotify"
     status: PlaybackStatus
     track: Track | None = None
     position_sec: float = 0.0
@@ -55,3 +48,4 @@ class ScrobbleRecord:
     player_name: str
     id: int | None = None   # SQLite row ID once persisted
     attempts: int = 0
+

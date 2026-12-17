@@ -24,7 +24,7 @@ class TestScrobbleTracker(unittest.TestCase):
     def _snap(self, status: PlaybackStatus, track: Track | None = None) -> PlayerSnapshot:
         return PlayerSnapshot(
             player_name="firefox",
-            bus_name="org.mpris.MediaPlayer2.firefox",
+            source_id="org.mpris.MediaPlayer2.firefox",
             status=status,
             track=track if track is not None else self.song,
         )

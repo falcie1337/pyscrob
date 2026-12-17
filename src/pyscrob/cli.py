@@ -58,11 +58,11 @@ def daemon_cmd(args: argparse.Namespace) -> int:
 
 async def _run_watch() -> None:
     from pyscrob.models import PlayerSnapshot
-    from pyscrob.mpris import MprisListener
+    from pyscrob.backends import create_backend
 
     queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
-    listener = MprisListener(queue)
-    await listener.start()
+    backend = create_backend(queue)
+    await backend.start()
     print("Watching MPRIS players... (press C-c to stop)")
 
     try:
@@ -78,7 +78,7 @@ async def _run_watch() -> None:
             else:
                 print(f"[{snap.player_name}] {snap.status.value:7} | (no track)")
     finally:
-        await listener.stop()
+        await backend.stop()
 
 
 def watch_cmd(args: argparse.Namespace) -> int:

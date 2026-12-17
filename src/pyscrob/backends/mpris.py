@@ -17,11 +17,16 @@ MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
+_MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
+
+
+def parse_mpris_status(raw: str | None) -> PlaybackStatus:
+    return _MPRIS_STATUS_MAP.get(raw or "", PlaybackStatus.STOPPED)
+
 
 def extract_player_name(bus_name: str) -> str:
     """Turn 'org.mpris.MediaPlayer2.firefox.instance_1_23' into 'firefox'."""
     short = bus_name.removeprefix(MPRIS_PREFIX)
-    # Browsers and multi-instance players (mpv, firefox, chromium) append '.instance...'
     return short.split(".instance", maxsplit=1)[0].lower()
 
 
@@ -48,10 +53,10 @@ def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
 
     raw_length = _unwrap(raw_metadata.get("mpris:length"))
     duration_sec = (
-            max(0.0, raw_length / 1_000_000.0)
-            if isinstance(raw_length, (int, float))
-            else 0.0
-            )
+        max(0.0, raw_length / 1_000_000.0)
+        if isinstance(raw_length, (int, float))
+        else 0.0
+    )
 
     track_id = str(_unwrap(raw_metadata.get("mpris:trackid")) or "")
 
@@ -60,13 +65,13 @@ def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
         title=title,
         album=album,
         duration_sec=duration_sec,
-        mpris_track_id=track_id,
+        source_track_id=track_id,
     )
     return track if track.is_scrobbleable_metadata else None
 
 
-class MprisListener:
-    """Watches the D-Bus session bus for MPRIS media players and emits PlayerSnapshots."""
+class MprisBackend:
+    """Linux MediaBackend watching the D-Bus session bus for MPRIS media players."""
 
     def __init__(
         self,
@@ -98,10 +103,8 @@ class MprisListener:
         )
         dbus_iface = dbus_obj.get_interface("org.freedesktop.DBus")
 
-        # Watch for players opening or closing while the daemon runs
         dbus_iface.on_name_owner_changed(self._on_name_owner_changed)
 
-        # Attach to any players already running when pyscrob starts
         names: list[str] = await dbus_iface.call_list_names()
         for name in names:
             if name.startswith(MPRIS_PREFIX):
@@ -120,7 +123,6 @@ class MprisListener:
             return
 
         if new_owner and not old_owner:
-            # New player appeared: schedule async attach and keep a strong task reference
             task = asyncio.create_task(self._attach_player(name))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -142,18 +144,21 @@ class MprisListener:
             props_iface = proxy.get_interface(PROPS_IFACE)
             initial = await props_iface.call_get_all(PLAYER_IFACE)
         except DBusError as exc:
-            # Short-lived players (like a browser tab closing mid-introspect) can vanish here
             log.debug("Could not attach to %s: %s", bus_name, exc)
             return
 
-        status = PlaybackStatus.from_mpris(_unwrap(initial.get("PlaybackStatus")))
+        status = parse_mpris_status(_unwrap(initial.get("PlaybackStatus")))
         track = parse_metadata(_unwrap(initial.get("Metadata")))
         raw_pos = _unwrap(initial.get("Position"))
-        pos_sec = max(0.0, float(raw_pos) / 1_000_000.0) if raw_pos is not None else 0.0
+        pos_sec = (
+            max(0.0, raw_pos / 1_000_000.0)
+            if isinstance(raw_pos, (int, float))
+            else 0.0
+        )
 
         snapshot = PlayerSnapshot(
             player_name=player_name,
-            bus_name=bus_name,
+            source_id=bus_name,
             status=status,
             track=track,
             position_sec=pos_sec,
@@ -184,7 +189,7 @@ class MprisListener:
         updated = False
 
         if "PlaybackStatus" in changed:
-            new_status = PlaybackStatus.from_mpris(_unwrap(changed["PlaybackStatus"]))
+            new_status = parse_mpris_status(_unwrap(changed["PlaybackStatus"]))
             updated = True
 
         if "Metadata" in changed:
@@ -210,7 +215,6 @@ class MprisListener:
         previous = self._snapshots.pop(bus_name, None)
         if previous is not None:
             log.info("Detached from MPRIS player: %s", previous.player_name)
-            # Notify downstream tracker that playback on this player ended
             self.queue.put_nowait(
                 replace(previous, status=PlaybackStatus.STOPPED, track=None)
             )

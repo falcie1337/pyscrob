@@ -25,7 +25,7 @@ class PlaySession:
     """Tracks effective listening time and live CLI overrides for one play on one player."""
 
     player_name: str
-    bus_name: str
+    source_id: str
     raw_track: Track             # Unmodified metadata from MPRIS (used for track-change detection & --save)
     track: Track                 # Active metadata after rules / live CLI edits (what gets scrobbled)
     status: PlaybackStatus
@@ -85,14 +85,14 @@ class ScrobbleTracker:
         """Process an incoming PlayerSnapshot from mpris.py."""
         now = self._clock()
         result = TrackerResult()
-        existing = self._sessions.get(snapshot.bus_name)
+        existing = self._sessions.get(snapshot.source_id)
 
         # Case 1: Player stopped or has no valid track metadata
         if snapshot.status == PlaybackStatus.STOPPED or snapshot.track is None:
             if existing is not None:
                 self._finalize_session(existing, now, result)
-                del self._sessions[snapshot.bus_name]
-                if self._active_bus == snapshot.bus_name:
+                del self._sessions[snapshot.source_id]
+                if self._active_bus == snapshot.source_id:
                     self._active_bus = None
             return result
 
@@ -103,7 +103,7 @@ class ScrobbleTracker:
 
             if snapshot.status == PlaybackStatus.PLAYING:
                 existing.resume_timer(now)
-                self._active_bus = snapshot.bus_name
+                self._active_bus = snapshot.source_id
                 if not was_playing and not existing.skipped:
                     result.now_playing = existing.track
             else:
@@ -122,7 +122,7 @@ class ScrobbleTracker:
 
         session = PlaySession(
             player_name=snapshot.player_name,
-            bus_name=snapshot.bus_name,
+            source_id=snapshot.source_id,
             raw_track=snapshot.track,
             track=active_track,
             status=snapshot.status,
@@ -132,11 +132,11 @@ class ScrobbleTracker:
 
         if snapshot.status == PlaybackStatus.PLAYING:
             session.resume_timer(now)
-            self._active_bus = snapshot.bus_name
+            self._active_bus = snapshot.source_id
             if not session.skipped:
                 result.now_playing = session.track
 
-        self._sessions[snapshot.bus_name] = session
+        self._sessions[snapshot.source_id] = session
         return result
 
     def check_scrobbles(self) -> list[ScrobbleRecord]:
