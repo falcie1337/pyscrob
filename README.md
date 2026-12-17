@@ -70,6 +70,30 @@ Default paths follow XDG conventions on Linux:
 | Data directory | `$XDG_DATA_HOME/pyscrob` (`~/.local/share/pyscrob`) |
 | Runtime directory | `$XDG_RUNTIME_DIR/pyscrob` (falls back to data dir) |
 
+## Architecture & Data Flow
+
+`pyscrob` is split into decoupled layers communicating through normalized immutable models (`Track`, `PlayerSnapshot`, `ScrobbleRecord`):
+
+```mermaid
+flowchart LR
+    MPRIS["D-Bus / MPRIS Players"] --> Backend["MprisBackend<br/>(backends/mpris.py)"]
+    Backend --> Queue["asyncio.Queue&lt;PlayerSnapshot&gt;"]
+    Queue --> Tracker["ScrobbleTracker<br/>(tracker.py)"]
+    Tracker -->|now_playing| Client["LastFmClient<br/>(scrobbler.py)"]
+    Tracker -->|ScrobbleRecord| DB[("SQLite Storage<br/>(storage.py)")]
+    DB -->|pending batch| Worker["ScrobbleWorker<br/>(scrobbler.py)"]
+    Worker --> Client
+    Client --> LastFM["Last.fm API"]
+```
+
+1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged` and subscribes to `PropertiesChanged` on `org.mpris.MediaPlayer2.Player`. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
+2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player bus name, applies optional metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
+3. **Persistence (`storage.py`)** — Stores three tables in `$XDG_DATA_HOME/pyscrob/pyscrob.db` (created with `0600` permissions):
+   - `scrobbles`: offline retry queue (`pending`/`sent`), attempt counts, error logs, and local play history/stats.
+   - `edit_rules`: persisted case-insensitive metadata overrides.
+   - `kv_store`: Last.fm API credentials and session key.
+4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 and backs off exponentially when offline.
+
 ## Data Storage
 
 `pyscrob` stores its state in a local SQLite database (`pyscrob.db` in the data directory, created with `0600` permissions in WAL mode) using three tables:
