@@ -1,30 +1,46 @@
 # pyscrob
 
-A lightweight CLI Last.fm scrobbler written in Python, designed for cross-platform support.
+A lightweight CLI Last.fm scrobbler written in Python, designed with cross-platform support in mind.
+
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: GPL-3.0](https://img.shields.io/github/license/falcie1337/pyscrob)](LICENSE)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
+![Status: Early Development](https://img.shields.io/badge/status-early%20development-orange)
 
 ## Project Status
 
 `pyscrob` is in early development (`v0.1.0`).
 
-The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Unix/Linux implementation (MPRIS over D-Bus) exists at this stage**.
+The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Linux implementation (MPRIS over D-Bus) exists at this stage**.
 
-Currently, the core MPRIS listener, playback tracker, SQLite storage, and Last.fm batch scrobbler are implemented and tested. The `watch` command works today, while `daemon`, `status`, and the `auth` CLI command are still being wired up.
+Currently, core components like the MPRIS listener, playback tracker, SQLite storage, and Last.fm batch scrobbler are implemented. Unit tests cover the playback tracker, storage layer, and scrobbling worker using mocked dependencies. The `watch` command works today, while `daemon`, `status`, and the `auth` CLI command are still being wired up.
 
 ## Features
 
-* **MPRIS Media Tracking:** Automatically discovers running and newly opened media players over D-Bus (`spotify`, `mpv`, `firefox`, etc.), with support for player allowlists and ignorelists.
-* **Accurate Scrobble Timing:** Uses a monotonic clock so paused time does not count toward scrobble thresholds (50% of track length or 4 minutes, for tracks at least 30 seconds long).
-* **Offline-First Queue:** Persists scrobbles locally in SQLite before submitting them to Last.fm in batches of up to 50, retrying automatically with exponential backoff when offline.
-* **Metadata Edits & Rules:** Supports skipping the current track, editing metadata before scrobbling, and saving case-insensitive rewrite rules for future plays.
-* **Pluggable Backend Architecture:** Media player listeners implement a minimal `MediaBackend` protocol to make adding non-Unix backends straightforward.
+### Implemented components
+
+- **MPRIS Media Tracking:** Player discovery and playback metadata monitoring.
+- **Playback Tracking:** Session management and scrobble threshold calculation.
+- **Offline Queue:** SQLite-backed persistence and automatic retry mechanism.
+- **Last.fm Integration:** Batch submission with exponential backoff.
+- **Metadata Editing:** Core support for live editing and persistent rewrite rules.
+- **Pluggable Media Backend Interface:** Common interface for OS-specific media listeners.
+
+### Planned functionality
+
+- Background daemon and lifecycle management.
+- CLI controls for skipping, loving tracks, and editing metadata.
+- Last.fm authentication through the CLI.
+- Windows and macOS media backends.
 
 ## Requirements
 
-* Python 3.11+
-* Linux / Unix with a running D-Bus session bus (for the current MPRIS backend)
-* Dependencies (installed automatically):
-  * `pylast >= 7.3.0`
-  * `dbus-fast >= 5.2.0` (Linux)
+- Python 3.11+
+- Linux with a running D-Bus session bus.
+- An MPRIS-compatible media player.
+- Dependencies (installed automatically):
+  - `pylast >= 7.3.0`
+  - `dbus-fast >= 5.2.0` (Linux)
 
 ## Installation
 
@@ -36,7 +52,7 @@ cd pyscrob
 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e .
+python -m pip install -e .
 ```
 
 This installs both `pyscrob` and `scrobble` as CLI commands.
@@ -55,24 +71,33 @@ pyscrob status   # Show current playback and daemon status (WIP)
 
 ## Configuration
 
-Last.fm API credentials can be provided via environment variables:
+### Last.fm API Credentials
+
+Last.fm API credentials are intended to be provided through environment variables:
 
 ```bash
 export PYSCROB_API_KEY="your_api_key"
 export PYSCROB_API_SECRET="your_api_secret"
 ```
 
-Default paths follow XDG conventions on Linux:
+The authentication implementation is present internally, but the `auth` CLI subcommand is not yet exposed. These variables will be used by the authentication workflow once it is wired up.
 
-| Purpose | Linux Default |
-| --- | --- |
-| Config directory | `$XDG_CONFIG_HOME/pyscrob` (`~/.config/pyscrob`) |
-| Data directory | `$XDG_DATA_HOME/pyscrob` (`~/.local/share/pyscrob`) |
-| Runtime directory | `$XDG_RUNTIME_DIR/pyscrob` (falls back to data dir) |
+### Data Storage
+
+The SQLite database currently follows XDG conventions on Linux:
+
+- `$XDG_DATA_HOME/pyscrob/pyscrob.db`
+- Default: `~/.local/share/pyscrob/pyscrob.db`
+
+The database stores the scrobble queue, metadata rewrite rules, and key-value data, including Last.fm credentials and session information.
+
+Cross-platform path helpers are present in `paths.py`, but they have not yet been integrated into SQLite storage. Only the Linux database path described above is currently used by the application.
 
 ## Architecture & Data Flow
 
-`pyscrob` is split into decoupled layers communicating through normalized immutable models (`Track`, `PlayerSnapshot`, `ScrobbleRecord`):
+`pyscrob` is split into decoupled layers communicating through normalized data models (`Track`, `PlayerSnapshot`, and `ScrobbleRecord`).
+
+The following diagram illustrates the intended data flow between the application's core components. Full daemon integration is still under development.
 
 ```mermaid
 flowchart LR
@@ -87,11 +112,13 @@ flowchart LR
 ```
 
 1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged` and subscribes to `PropertiesChanged` on `org.mpris.MediaPlayer2.Player`. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
-2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player bus name, applies optional metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
-3. **Persistence (`storage.py`)** — Stores three tables in `$XDG_DATA_HOME/pyscrob/pyscrob.db` (created with `0600` permissions):
+2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player source ID, applies optional metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
+3. **Persistence (`storage.py`)** — Stores three tables in `$XDG_DATA_HOME/pyscrob/pyscrob.db`:
    - `scrobbles`: offline retry queue (`pending`/`sent`), attempt counts, error logs, and local play history/stats.
    - `edit_rules`: persisted case-insensitive metadata overrides.
    - `kv_store`: Last.fm API credentials and session key.
+
+   On Linux, newly created database files are restricted to owner-only permissions (`0600`).
 4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 and backs off exponentially when offline.
 
 ## Development
@@ -126,10 +153,10 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-* Wire up the `auth` CLI subcommand for Last.fm authentication.
-* Implement the background `daemon` and `status` commands.
-* Add CLI controls for live track skipping and metadata edit rules.
-* Add additional platform backends (e.g., Windows / macOS) using the `MediaBackend` interface.
+- Wire up the `auth` CLI subcommand for Last.fm authentication.
+- Implement the background `daemon` and `status` commands.
+- Add CLI controls for live track skipping, loving tracks, and metadata editing.
+- Add additional platform backends (e.g., Windows / macOS) using the `MediaBackend` interface.
 
 ## License
 
