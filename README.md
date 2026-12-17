@@ -94,14 +94,6 @@ flowchart LR
    - `kv_store`: Last.fm API credentials and session key.
 4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 and backs off exponentially when offline.
 
-## Data Storage
-
-`pyscrob` stores its state in a local SQLite database (`pyscrob.db` in the data directory, created with `0600` permissions in WAL mode) using three tables:
-
-* **`scrobbles`**: Offline retry queue (`pending`/`sent`), attempt counts, error logs, and local listening history.
-* **`edit_rules`**: Saved case-insensitive metadata rewrite rules (`raw_artist` + `raw_title`).
-* **`kv_store`**: Stored Last.fm API credentials and session key.
-
 ## Development
 
 ### Project Structure
