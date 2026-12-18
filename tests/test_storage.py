@@ -19,10 +19,15 @@ class TestStorage(unittest.TestCase):
         )
         row_id = self.db.enqueue_scrobble(r1)
         self.assertEqual(row_id, 1)
+        self.assertTrue(self.db.has_pending_scrobbles())
 
         pending = self.db.get_pending_scrobbles()
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0].track.title, "Digital Bath")
+
+        # Empty sequences are safe no-ops
+        self.db.mark_failed([], "ignored")
+        self.db.mark_sent([])
 
         # Simulate offline failure -> stays pending with attempts=1
         self.db.mark_failed([row_id], "network unreachable")
@@ -31,14 +36,26 @@ class TestStorage(unittest.TestCase):
 
         # Simulate successful flush -> moves to sent
         self.db.mark_sent([row_id])
+        self.assertFalse(self.db.has_pending_scrobbles())
         self.assertEqual(self.db.get_pending_scrobbles(), [])
+
+        # Add a second still-pending scrobble to verify grouped status counts
+        self.db.enqueue_scrobble(
+            ScrobbleRecord(
+                track=Track(artist="Tool", title="Lateralus", duration_sec=564.0),
+                timestamp=1700000200,
+                player_name="mpv",
+            )
+        )
 
         stats = self.db.get_stats()
         self.assertEqual(stats["total_sent"], 1)
-        self.assertEqual(stats["pending"], 0)
+        self.assertEqual(stats["pending"], 1)
         self.assertEqual(stats["top_artists"][0]["artist"], "Deftones")
 
     def test_edit_rules_upsert_and_case_insensitive_lookup(self) -> None:
+        self.assertIsNone(self.db.find_edit_rule("Unknown", "Track"))
+
         self.db.save_edit_rule("Deftones", "Change (In the House of Flies) - Remastered", new_title="Change")
         self.db.save_edit_rule("deftones", "Change (In the House of Flies) - Remastered", new_title="Change (In the House of Flies)")
 

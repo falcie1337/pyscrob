@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Self
 
 from dbus_fast import BusType, DBusError, Variant
 from dbus_fast.aio import MessageBus
@@ -16,6 +16,7 @@ MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
+USEC_PER_SEC = 1_000_000.0
 
 _MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
 
@@ -35,37 +36,35 @@ def _unwrap(value: Any) -> Any:
     return value.value if isinstance(value, Variant) else value
 
 
+def _get_unwrapped(mapping: dict[str, Any], key: str) -> Any:
+    return _unwrap(mapping.get(key))
+
+
+def _usec_to_sec(raw: Any) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(0.0, raw / USEC_PER_SEC)
+    return 0.0
+
+
+def _parse_artist(raw_artist: Any) -> str:
+    if isinstance(raw_artist, list):
+        return ", ".join(name for item in raw_artist if (name := str(item).strip()))
+    if raw_artist is not None:
+        return str(raw_artist).strip()
+    return ""
+
+
 def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
     """Convert an MPRIS Metadata dict into a normalized Track."""
     if not raw_metadata:
         return None
 
-    raw_artist = _unwrap(raw_metadata.get("xesam:artist"))
-    if isinstance(raw_artist, list):
-        artist = ", ".join(str(a).strip() for a in raw_artist if str(a).strip())
-    elif raw_artist is not None:
-        artist = str(raw_artist).strip()
-    else:
-        artist = ""
-
-    title = str(_unwrap(raw_metadata.get("xesam:title")) or "").strip()
-    album = str(_unwrap(raw_metadata.get("xesam:album")) or "").strip()
-
-    raw_length = _unwrap(raw_metadata.get("mpris:length"))
-    duration_sec = (
-        max(0.0, raw_length / 1_000_000.0)
-        if isinstance(raw_length, (int, float))
-        else 0.0
-    )
-
-    track_id = str(_unwrap(raw_metadata.get("mpris:trackid")) or "")
-
     track = Track(
-        artist=artist,
-        title=title,
-        album=album,
-        duration_sec=duration_sec,
-        source_track_id=track_id,
+        artist=_parse_artist(_get_unwrapped(raw_metadata, "xesam:artist")),
+        title=str(_get_unwrapped(raw_metadata, "xesam:title") or "").strip(),
+        album=str(_get_unwrapped(raw_metadata, "xesam:album") or "").strip(),
+        duration_sec=_usec_to_sec(_get_unwrapped(raw_metadata, "mpris:length")),
+        source_track_id=str(_get_unwrapped(raw_metadata, "mpris:trackid") or ""),
     )
     return track if track.is_scrobbleable_metadata else None
 
@@ -87,6 +86,17 @@ class MprisBackend:
         self._snapshots: dict[str, PlayerSnapshot] = {}
         self._callbacks: dict[str, tuple[Any, Any]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    async def __aenter__(self) -> Self:
+        try:
+            await self.start()
+        except BaseException:
+            await self.stop()
+            raise
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        await self.stop()
 
     def _is_player_allowed(self, player_name: str) -> bool:
         if self.allowed_players is not None:
@@ -111,9 +121,19 @@ class MprisBackend:
                 await self._attach_player(name)
 
     async def stop(self) -> None:
-        """Cancel pending tasks and cleanly disconnect from D-Bus."""
-        for task in list(self._tasks):
+        """Cancel pending tasks, clear subscriptions, and cleanly disconnect from D-Bus."""
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        for props_iface, callback in self._callbacks.values():
+            props_iface.off_properties_changed(callback)
+        self._callbacks.clear()
+        self._snapshots.clear()
+
         if self._bus is not None:
             self._bus.disconnect()
             self._bus = None
@@ -122,12 +142,43 @@ class MprisBackend:
         if not name.startswith(MPRIS_PREFIX):
             return
 
-        if new_owner and not old_owner:
+        if old_owner:
+            self._detach_player(name)
+        if new_owner:
             task = asyncio.create_task(self._attach_player(name))
             self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-        elif old_owner and not new_owner:
-            self._detach_player(name)
+            task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log.warning("Unexpected error in background MPRIS task: %s", exc, exc_info=exc)
+
+    def _build_initial_snapshot(
+        self,
+        bus_name: str,
+        player_name: str,
+        initial: dict[str, Any],
+    ) -> PlayerSnapshot:
+        return PlayerSnapshot(
+            player_name=player_name,
+            source_id=bus_name,
+            status=parse_mpris_status(_get_unwrapped(initial, "PlaybackStatus")),
+            track=parse_metadata(_get_unwrapped(initial, "Metadata")),
+            position_sec=_usec_to_sec(_get_unwrapped(initial, "Position")),
+        )
+
+    def _subscribe_player(self, bus_name: str, props_iface: Any) -> None:
+        def on_props_changed(
+            interface_name: str,
+            changed: dict[str, Variant],
+            invalidated: list[str],
+        ) -> None:
+            if interface_name == PLAYER_IFACE:
+                self._handle_properties_changed(bus_name, changed)
+
+        props_iface.on_properties_changed(on_props_changed)
+        self._callbacks[bus_name] = (props_iface, on_props_changed)
 
     async def _attach_player(self, bus_name: str) -> None:
         if self._bus is None or bus_name in self._callbacks:
@@ -147,57 +198,29 @@ class MprisBackend:
             log.debug("Could not attach to %s: %s", bus_name, exc)
             return
 
-        status = parse_mpris_status(_unwrap(initial.get("PlaybackStatus")))
-        track = parse_metadata(_unwrap(initial.get("Metadata")))
-        raw_pos = _unwrap(initial.get("Position"))
-        pos_sec = (
-            max(0.0, raw_pos / 1_000_000.0)
-            if isinstance(raw_pos, (int, float))
-            else 0.0
-        )
-
-        snapshot = PlayerSnapshot(
-            player_name=player_name,
-            source_id=bus_name,
-            status=status,
-            track=track,
-            position_sec=pos_sec,
-        )
+        snapshot = self._build_initial_snapshot(bus_name, player_name, initial)
         self._snapshots[bus_name] = snapshot
         self.queue.put_nowait(snapshot)
-
-        def on_props_changed(
-            interface_name: str,
-            changed: dict[str, Variant],
-            invalidated: list[str],
-        ) -> None:
-            if interface_name != PLAYER_IFACE:
-                return
-            self._handle_properties_changed(bus_name, changed)
-
-        props_iface.on_properties_changed(on_props_changed)
-        self._callbacks[bus_name] = (props_iface, on_props_changed)
+        self._subscribe_player(bus_name, props_iface)
         log.info("Attached to MPRIS player: %s (%s)", player_name, bus_name)
 
     def _handle_properties_changed(self, bus_name: str, changed: dict[str, Variant]) -> None:
+        if "PlaybackStatus" not in changed and "Metadata" not in changed:
+            return
         current = self._snapshots.get(bus_name)
         if current is None:
             return
 
-        new_status = current.status
-        new_track = current.track
-        updated = False
-
-        if "PlaybackStatus" in changed:
-            new_status = parse_mpris_status(_unwrap(changed["PlaybackStatus"]))
-            updated = True
-
-        if "Metadata" in changed:
-            new_track = parse_metadata(_unwrap(changed["Metadata"]))
-            updated = True
-
-        if not updated:
-            return
+        new_status = (
+            parse_mpris_status(_get_unwrapped(changed, "PlaybackStatus"))
+            if "PlaybackStatus" in changed
+            else current.status
+        )
+        new_track = (
+            parse_metadata(_get_unwrapped(changed, "Metadata"))
+            if "Metadata" in changed
+            else current.track
+        )
 
         snapshot = replace(current, status=new_status, track=new_track)
         if snapshot == current:

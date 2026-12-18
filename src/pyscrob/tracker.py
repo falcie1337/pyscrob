@@ -13,6 +13,10 @@ MIN_TRACK_DURATION_SEC = 30.0
 MAX_SCROBBLE_THRESHOLD_SEC = 240.0  # Last.fm: 50% of track OR 4 minutes, whichever is first
 
 
+def _default_wall_clock() -> int:
+    return int(time.time())
+
+
 def scrobble_threshold(duration_sec: float) -> float | None:
     """Return seconds of playback needed to scrobble, or None if track is too short."""
     if duration_sec < MIN_TRACK_DURATION_SEC:
@@ -26,11 +30,11 @@ class PlaySession:
 
     player_name: str
     source_id: str
-    raw_track: Track             # Unmodified metadata from MPRIS (used for track-change detection & --save)
-    track: Track                 # Active metadata after rules / live CLI edits (what gets scrobbled)
+    raw_track: Track                 # Unmodified metadata from backend (track-change detection & --save)
+    track: Track                     # Active metadata after rules / live CLI edits (what gets scrobbled)
     status: PlaybackStatus
-    started_at: int              # Unix timestamp when playback began (sent to Last.fm)
-    elapsed_sec: float = 0.0     # Accumulated playback time while Playing
+    started_at: int                  # Unix timestamp when playback began (sent to Last.fm)
+    elapsed_sec: float = 0.0         # Accumulated playback time while Playing
     resumed_at: float | None = None  # Monotonic timestamp of last transition to Playing
     scrobbled: bool = False
     skipped: bool = False
@@ -57,10 +61,46 @@ class PlaySession:
             return False
         return self.current_elapsed(now) >= threshold
 
+    def try_scrobble(self, now: float) -> ScrobbleRecord | None:
+        """Emit a ScrobbleRecord once if the threshold has been reached."""
+        if not self.is_ready_to_scrobble(now):
+            return None
+        self.scrobbled = True
+        record = ScrobbleRecord(
+            track=self.track,
+            timestamp=self.started_at,
+            player_name=self.player_name,
+        )
+        log.info("Queued scrobble: %s - %s", record.track.artist, record.track.title)
+        return record
+
+    def finalize(self, now: float) -> ScrobbleRecord | None:
+        """Pause the session timer and emit a final scrobble if ready."""
+        self.pause_timer(now)
+        return self.try_scrobble(now)
+
+    def mark_skipped(self) -> None:
+        self.skipped = True
+        log.info("Skipping scrobble: %s - %s", self.track.artist, self.track.title)
+
+    def apply_edit(
+        self,
+        artist: str | None = None,
+        title: str | None = None,
+        album: str | None = None,
+    ) -> None:
+        self.track = replace(
+            self.track,
+            artist=artist if artist is not None else self.track.artist,
+            title=title if title is not None else self.track.title,
+            album=album if album is not None else self.track.album,
+        )
+        log.info("Live-edited track to: %s - %s", self.track.artist, self.track.title)
+
 
 @dataclass(slots=True)
 class TrackerResult:
-    """Side effects emitted by the tracker for daemon.py to dispatch."""
+    """Side effects emitted by the tracker for callers to dispatch."""
 
     now_playing: Track | None = None
     scrobbles: list[ScrobbleRecord] = field(default_factory=list)
@@ -73,95 +113,52 @@ class ScrobbleTracker:
         self,
         transform: Callable[[Track], Track | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], int] = lambda: int(time.time()),
+        wall_clock: Callable[[], int] = _default_wall_clock,
     ) -> None:
         self._transform = transform
         self._clock = clock
         self._wall_clock = wall_clock
         self._sessions: dict[str, PlaySession] = {}
-        self._active_bus: str | None = None
+        self._active_source_id: str | None = None
 
     def handle_snapshot(self, snapshot: PlayerSnapshot) -> TrackerResult:
-        """Process an incoming PlayerSnapshot from mpris.py."""
+        """Process an incoming PlayerSnapshot from a MediaBackend."""
         now = self._clock()
         result = TrackerResult()
         existing = self._sessions.get(snapshot.source_id)
 
-        # Case 1: Player stopped or has no valid track metadata
         if snapshot.status == PlaybackStatus.STOPPED or snapshot.track is None:
-            if existing is not None:
-                self._finalize_session(existing, now, result)
-                del self._sessions[snapshot.source_id]
-                if self._active_bus == snapshot.source_id:
-                    self._active_bus = None
-            return result
+            self._handle_stop(snapshot.source_id, existing, now, result)
+        elif existing is not None and existing.raw_track == snapshot.track:
+            self._handle_same_track(existing, snapshot, now, result)
+        else:
+            self._handle_new_track(existing, snapshot, snapshot.track, now, result)
 
-        # Case 2: Same track on the same player (e.g. Playing <-> Paused)
-        if existing is not None and existing.raw_track == snapshot.track:
-            was_playing = existing.status == PlaybackStatus.PLAYING
-            existing.status = snapshot.status
-
-            if snapshot.status == PlaybackStatus.PLAYING:
-                existing.resume_timer(now)
-                self._active_bus = snapshot.source_id
-                if not was_playing and not existing.skipped:
-                    result.now_playing = existing.track
-            else:
-                existing.pause_timer(now)
-                self._maybe_emit_scrobble(existing, now, result)
-
-            return result
-
-        # Case 3: New track started on this player
-        if existing is not None:
-            self._finalize_session(existing, now, result)
-
-        cleaned = self._apply_transform(snapshot.track)
-        skipped = cleaned is None
-        active_track = cleaned if cleaned is not None else snapshot.track
-
-        session = PlaySession(
-            player_name=snapshot.player_name,
-            source_id=snapshot.source_id,
-            raw_track=snapshot.track,
-            track=active_track,
-            status=snapshot.status,
-            started_at=self._wall_clock(),
-            skipped=skipped,
-        )
-
-        if snapshot.status == PlaybackStatus.PLAYING:
-            session.resume_timer(now)
-            self._active_bus = snapshot.source_id
-            if not session.skipped:
-                result.now_playing = session.track
-
-        self._sessions[snapshot.source_id] = session
         return result
 
     def check_scrobbles(self) -> list[ScrobbleRecord]:
-        """Called periodically (e.g. every 1s) by daemon.py to flush tracks that hit the threshold."""
+        """Called periodically (e.g. every 1s) to flush tracks that hit the threshold."""
         now = self._clock()
-        result = TrackerResult()
-        for session in self._sessions.values():
-            self._maybe_emit_scrobble(session, now, result)
-        return result.scrobbles
+        return [
+            record
+            for session in self._sessions.values()
+            if (record := session.try_scrobble(now)) is not None
+        ]
 
     def get_active_session(self) -> PlaySession | None:
         """Return the currently playing session, or the most recent paused one."""
-        if self._active_bus and self._active_bus in self._sessions:
-            return self._sessions[self._active_bus]
+        if self._active_source_id and self._active_source_id in self._sessions:
+            return self._sessions[self._active_source_id]
         for session in self._sessions.values():
             if session.status == PlaybackStatus.PLAYING:
                 return session
-        return next(iter(self._sessions.values()), None)
+        return next(reversed(self._sessions.values()), None)
 
     def skip_current(self) -> PlaySession | None:
         """Suppress scrobbling for the active track (triggered by `pyscrob skip`)."""
         session = self.get_active_session()
         if session is not None:
-            session.skipped = True
-            log.info("Skipping scrobble: %s - %s", session.track.artist, session.track.title)
+            session.mark_skipped()
         return session
 
     def edit_current(
@@ -174,36 +171,80 @@ class ScrobbleTracker:
         session = self.get_active_session()
         if session is None:
             return None
-
-        session.track = replace(
-            session.track,
-            artist=artist if artist is not None else session.track.artist,
-            title=title if title is not None else session.track.title,
-            album=album if album is not None else session.track.album,
-        )
-        log.info("Live-edited track to: %s - %s", session.track.artist, session.track.title)
+        session.apply_edit(artist=artist, title=title, album=album)
         return session
+
+    def _handle_stop(
+        self,
+        source_id: str,
+        existing: PlaySession | None,
+        now: float,
+        result: TrackerResult,
+    ) -> None:
+        if existing is None:
+            return
+        if (record := existing.finalize(now)) is not None:
+            result.scrobbles.append(record)
+        del self._sessions[source_id]
+        if self._active_source_id == source_id:
+            self._active_source_id = None
+
+    def _handle_same_track(
+        self,
+        session: PlaySession,
+        snapshot: PlayerSnapshot,
+        now: float,
+        result: TrackerResult,
+    ) -> None:
+        was_playing = session.status == PlaybackStatus.PLAYING
+        session.status = snapshot.status
+
+        if snapshot.status == PlaybackStatus.PLAYING:
+            self._activate_playing(session, now, result, emit_now_playing=not was_playing)
+        elif (record := session.finalize(now)) is not None:
+            result.scrobbles.append(record)
+
+    def _handle_new_track(
+        self,
+        existing: PlaySession | None,
+        snapshot: PlayerSnapshot,
+        track: Track,
+        now: float,
+        result: TrackerResult,
+    ) -> None:
+        if existing is not None and (record := existing.finalize(now)) is not None:
+            result.scrobbles.append(record)
+
+        cleaned = self._apply_transform(track)
+        session = PlaySession(
+            player_name=snapshot.player_name,
+            source_id=snapshot.source_id,
+            raw_track=track,
+            track=cleaned if cleaned is not None else track,
+            status=snapshot.status,
+            started_at=self._wall_clock(),
+            skipped=cleaned is None,
+        )
+
+        if snapshot.status == PlaybackStatus.PLAYING:
+            self._activate_playing(session, now, result, emit_now_playing=True)
+
+        self._sessions[snapshot.source_id] = session
+
+    def _activate_playing(
+        self,
+        session: PlaySession,
+        now: float,
+        result: TrackerResult,
+        *,
+        emit_now_playing: bool,
+    ) -> None:
+        session.resume_timer(now)
+        self._active_source_id = session.source_id
+        if emit_now_playing and not session.skipped:
+            result.now_playing = session.track
 
     def _apply_transform(self, track: Track) -> Track | None:
         if self._transform is None:
             return track
         return self._transform(track)
-
-    def _finalize_session(
-        self, session: PlaySession, now: float, result: TrackerResult
-    ) -> None:
-        session.pause_timer(now)
-        self._maybe_emit_scrobble(session, now, result)
-
-    def _maybe_emit_scrobble(
-        self, session: PlaySession, now: float, result: TrackerResult
-    ) -> None:
-        if session.is_ready_to_scrobble(now):
-            session.scrobbled = True
-            record = ScrobbleRecord(
-                track=session.track,
-                timestamp=session.started_at,
-                player_name=session.player_name,
-            )
-            result.scrobbles.append(record)
-            log.info("Queued scrobble: %s - %s", record.track.artist, record.track.title)

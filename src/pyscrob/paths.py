@@ -1,39 +1,42 @@
 from __future__ import annotations
 
-
 import os
 import sys
 from pathlib import Path
+
+APP_NAME = "pyscrob"
+
+
+def _env_or_default(env_var: str, fallback: Path) -> Path:
+    return Path(os.environ.get(env_var) or fallback) / APP_NAME
+
+
+def _macos_app_support_dir() -> Path:
+    return Path.home() / "Library" / "Application Support" / APP_NAME
 
 
 def config_dir() -> Path:
     """User-authored config directory (config.py)."""
     if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
-        return base / "pyscrob"
+        return _env_or_default("APPDATA", Path.home() / "AppData" / "Roaming")
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "pyscrob"
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "pyscrob"
+        return _macos_app_support_dir()
+    return _env_or_default("XDG_CONFIG_HOME", Path.home() / ".config")
 
 
 def data_dir() -> Path:
     """App-managed persistent data directory (pyscrob.db)."""
     if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        return base / "pyscrob"
+        return _env_or_default("LOCALAPPDATA", Path.home() / "AppData" / "Local")
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "pyscrob"
-    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    return base / "pyscrob"
+        return _macos_app_support_dir()
+    return _env_or_default("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
 
 def runtime_dir() -> Path:
     """Ephemeral per-user runtime directory (daemon.json with TCP port + token)."""
-    if sys.platform != "win32":
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
-        if xdg_runtime:
-            return Path(xdg_runtime) / "pyscrob"
+    if sys.platform != "win32" and (xdg_runtime := os.environ.get("XDG_RUNTIME_DIR")):
+        return Path(xdg_runtime) / APP_NAME
     return data_dir()
 
 

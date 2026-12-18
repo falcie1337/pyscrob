@@ -1,13 +1,21 @@
 from __future__ import annotations
 
-from pyscrob.paths import data_dir, restrict_permissions
 import sqlite3
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pyscrob.models import ScrobbleRecord, Track
+from pyscrob.models import (
+    ArtistPlayCount,
+    EditRule,
+    RecentScrobble,
+    ScrobbleRecord,
+    ScrobbleStats,
+    ScrobbleStatus,
+    Track,
+)
+from pyscrob.paths import data_dir, restrict_permissions
 
 
 SCHEMA = """
@@ -50,7 +58,8 @@ class Storage:
     """SQLite backend for the offline scrobble queue, local stats, saved edits, and session key."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
-        if db_path == ":memory:":
+        is_memory = db_path == ":memory:"
+        if is_memory:
             self._conn = sqlite3.connect(":memory:")
         else:
             path = Path(db_path) if db_path is not None else data_dir() / "pyscrob.db"
@@ -62,9 +71,9 @@ class Storage:
                 restrict_permissions(path)
 
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
+        if not is_memory:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.executescript(SCHEMA)
-        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -79,24 +88,34 @@ class Storage:
 
     def enqueue_scrobble(self, record: ScrobbleRecord) -> int:
         """Persist a new scrobble as 'pending' and assign its SQLite row ID."""
-        cur = self._conn.execute(
-            """
-            INSERT INTO scrobbles (artist, title, album, duration_sec, timestamp, player_name, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending')
-            """,
-            (
-                record.track.artist,
-                record.track.title,
-                record.track.album,
-                record.track.duration_sec,
-                record.timestamp,
-                record.player_name,
-            ),
-        )
-        self._conn.commit()
-        assert cur.lastrowid is not None
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO scrobbles (artist, title, album, duration_sec, timestamp, player_name, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.track.artist,
+                    record.track.title,
+                    record.track.album,
+                    record.track.duration_sec,
+                    record.timestamp,
+                    record.player_name,
+                    ScrobbleStatus.PENDING,
+                ),
+            )
+        if cur.lastrowid is None:
+            raise RuntimeError("INSERT into scrobbles did not produce a row ID")
         record.id = cur.lastrowid
         return record.id
+
+    def has_pending_scrobbles(self) -> bool:
+        """Return True if at least one scrobble is waiting to be sent."""
+        row = self._conn.execute(
+            "SELECT 1 FROM scrobbles WHERE status = ? LIMIT 1",
+            (ScrobbleStatus.PENDING,),
+        ).fetchone()
+        return row is not None
 
     def get_pending_scrobbles(self, limit: int = 50) -> list[ScrobbleRecord]:
         """Fetch up to `limit` oldest pending scrobbles (Last.fm batch max is 50)."""
@@ -104,11 +123,11 @@ class Storage:
             """
             SELECT id, artist, title, album, duration_sec, timestamp, player_name, attempts
             FROM scrobbles
-            WHERE status = 'pending'
+            WHERE status = ?
             ORDER BY timestamp ASC
             LIMIT ?
             """,
-            (limit,),
+            (ScrobbleStatus.PENDING, limit),
         ).fetchall()
 
         return [
@@ -127,28 +146,36 @@ class Storage:
             for row in rows
         ]
 
-    def mark_sent(self, record_ids: Sequence[int]) -> None:
-        """Mark scrobbles as successfully submitted to Last.fm."""
+    def _update_scrobbles_by_ids(
+        self,
+        set_clause: str,
+        params: tuple[Any, ...],
+        record_ids: Sequence[int],
+    ) -> None:
         if not record_ids:
             return
-        now = int(time.time())
-        placeholders = ",".join("?" for _ in record_ids)
-        self._conn.execute(
-            f"UPDATE scrobbles SET status = 'sent', sent_at = ?, last_error = '' WHERE id IN ({placeholders})",
-            (now, *record_ids),
+        placeholders = ",".join(["?"] * len(record_ids))
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE scrobbles SET {set_clause} WHERE id IN ({placeholders})",
+                (*params, *record_ids),
+            )
+
+    def mark_sent(self, record_ids: Sequence[int]) -> None:
+        """Mark scrobbles as successfully submitted to Last.fm."""
+        self._update_scrobbles_by_ids(
+            "status = ?, sent_at = ?, last_error = ''",
+            (ScrobbleStatus.SENT, int(time.time())),
+            record_ids,
         )
-        self._conn.commit()
 
     def mark_failed(self, record_ids: Sequence[int], error: str) -> None:
         """Record a failed submission attempt while keeping rows 'pending' for retry."""
-        if not record_ids:
-            return
-        placeholders = ",".join("?" for _ in record_ids)
-        self._conn.execute(
-            f"UPDATE scrobbles SET attempts = attempts + 1, last_error = ? WHERE id IN ({placeholders})",
-            (error, *record_ids),
+        self._update_scrobbles_by_ids(
+            "attempts = attempts + 1, last_error = ?",
+            (error,),
+            record_ids,
         )
-        self._conn.commit()
 
     # --- Persisted Manual Edit Rules (`pyscrob edit --save`) ---
 
@@ -161,29 +188,29 @@ class Storage:
         new_album: str | None = None,
     ) -> None:
         """Insert or update a saved metadata rewrite rule for a specific raw track."""
-        self._conn.execute(
-            """
-            INSERT INTO edit_rules (raw_artist, raw_title, new_artist, new_title, new_album, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(raw_artist, raw_title) DO UPDATE SET
-                new_artist = excluded.new_artist,
-                new_title  = excluded.new_title,
-                new_album  = excluded.new_album,
-                created_at = excluded.created_at
-            """,
-            (
-                raw_artist.casefold(),
-                raw_title.casefold(),
-                new_artist,
-                new_title,
-                new_album,
-                int(time.time()),
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO edit_rules (raw_artist, raw_title, new_artist, new_title, new_album, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(raw_artist, raw_title) DO UPDATE SET
+                    new_artist = excluded.new_artist,
+                    new_title  = excluded.new_title,
+                    new_album  = excluded.new_album,
+                    created_at = excluded.created_at
+                """,
+                (
+                    raw_artist.casefold(),
+                    raw_title.casefold(),
+                    new_artist,
+                    new_title,
+                    new_album,
+                    int(time.time()),
+                ),
+            )
 
-    def find_edit_rule(self, raw_artist: str, raw_title: str) -> dict[str, str | None] | None:
-        """Look up a saved manual edit for the given raw MPRIS artist + title."""
+    def find_edit_rule(self, raw_artist: str, raw_title: str) -> EditRule | None:
+        """Look up a saved manual edit for the given raw artist + title."""
         row = self._conn.execute(
             """
             SELECT new_artist, new_title, new_album
@@ -194,44 +221,44 @@ class Storage:
         ).fetchone()
         if row is None:
             return None
-        return {
-            "artist": row["new_artist"],
-            "title": row["new_title"],
-            "album": row["new_album"],
-        }
+        return EditRule(
+            artist=row["new_artist"],
+            title=row["new_title"],
+            album=row["new_album"],
+        )
 
     # --- Local Stats (`pyscrob stats`) ---
 
-    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> dict[str, Any]:
+    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> ScrobbleStats:
         """Return summary statistics from local scrobble history."""
-        total_sent = self._conn.execute(
-            "SELECT COUNT(*) FROM scrobbles WHERE status = 'sent'"
-        ).fetchone()[0]
-        pending_count = self._conn.execute(
-            "SELECT COUNT(*) FROM scrobbles WHERE status = 'pending'"
-        ).fetchone()[0]
+        counts = {
+            row["status"]: row["cnt"]
+            for row in self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM scrobbles GROUP BY status"
+            ).fetchall()
+        }
 
-        top_artists = [
-            {"artist": row["artist"], "plays": row["plays"]}
+        top_artists: list[ArtistPlayCount] = [
+            ArtistPlayCount(artist=row["artist"], plays=row["plays"])
             for row in self._conn.execute(
                 """
                 SELECT artist, COUNT(*) AS plays
                 FROM scrobbles
                 GROUP BY artist
-                ORDER BY plays DESC
+                ORDER BY plays DESC, artist ASC
                 LIMIT ?
                 """,
                 (top_limit,),
             ).fetchall()
         ]
 
-        recent = [
-            {
-                "artist": row["artist"],
-                "title": row["title"],
-                "status": row["status"],
-                "timestamp": row["timestamp"],
-            }
+        recent: list[RecentScrobble] = [
+            RecentScrobble(
+                artist=row["artist"],
+                title=row["title"],
+                status=row["status"],
+                timestamp=row["timestamp"],
+            )
             for row in self._conn.execute(
                 """
                 SELECT artist, title, status, timestamp
@@ -243,12 +270,12 @@ class Storage:
             ).fetchall()
         ]
 
-        return {
-            "total_sent": total_sent,
-            "pending": pending_count,
-            "top_artists": top_artists,
-            "recent": recent,
-        }
+        return ScrobbleStats(
+            total_sent=counts.get(ScrobbleStatus.SENT, 0),
+            pending=counts.get(ScrobbleStatus.PENDING, 0),
+            top_artists=top_artists,
+            recent=recent,
+        )
 
     # --- Key-Value Store (session key, etc.) ---
 
@@ -257,8 +284,8 @@ class Storage:
         return row["value"] if row is not None else None
 
     def set_kv(self, key: str, value: str) -> None:
-        self._conn.execute(
-            "INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )

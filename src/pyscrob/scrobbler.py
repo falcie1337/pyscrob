@@ -1,24 +1,58 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import webbrowser
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 import pylast
 
 from pyscrob.models import ScrobbleRecord, Track
-from pyscrob.storage import Storage
 
 log = logging.getLogger(__name__)
 
 BASE_BACKOFF_SEC = 15.0
 MAX_BACKOFF_SEC = 300.0
+IDLE_POLL_INTERVAL_SEC = 60.0
 BATCH_LIMIT = 50  # Last.fm track.scrobble max batch size
 
-DEFAULT_API_KEY = ""
-DEFAULT_API_SECRET = ""
+RETRIABLE_ERRORS: tuple[type[Exception], ...] = (
+    pylast.PyLastError,
+    OSError,
+    TimeoutError,
+)
+
+
+class ScrobbleClient(Protocol):
+    """Minimal submission interface required by ScrobbleWorker."""
+
+    async def scrobble_batch(self, records: Sequence[ScrobbleRecord]) -> None: ...
+
+
+class ScrobbleStore(Protocol):
+    """Minimal persistence interface required by ScrobbleWorker."""
+
+    def get_pending_scrobbles(self, limit: int = 50) -> list[ScrobbleRecord]: ...
+
+    def has_pending_scrobbles(self) -> bool: ...
+
+    def mark_sent(self, record_ids: Sequence[int]) -> None: ...
+
+    def mark_failed(self, record_ids: Sequence[int], error: str) -> None: ...
+
+
+def _record_to_payload(record: ScrobbleRecord) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "artist": record.track.artist,
+        "title": record.track.title,
+        "timestamp": record.timestamp,
+    }
+    if record.track.album:
+        item["album"] = record.track.album
+    if record.track.duration_sec > 0:
+        item["duration"] = int(record.track.duration_sec)
+    return item
 
 
 class LastFmClient:
@@ -41,19 +75,7 @@ class LastFmClient:
         )
 
     async def scrobble_batch(self, records: Sequence[ScrobbleRecord]) -> None:
-        payload: list[dict[str, Any]] = []
-        for rec in records:
-            item: dict[str, Any] = {
-                "artist": rec.track.artist,
-                "title": rec.track.title,
-                "timestamp": rec.timestamp,
-            }
-            if rec.track.album:
-                item["album"] = rec.track.album
-            if rec.track.duration_sec > 0:
-                item["duration"] = int(rec.track.duration_sec)
-            payload.append(item)
-
+        payload = [_record_to_payload(rec) for rec in records]
         await asyncio.to_thread(self._network.scrobble_many, payload)
 
     async def love_track(self, track: Track) -> None:
@@ -63,27 +85,27 @@ class LastFmClient:
         await asyncio.to_thread(_love)
 
 
-def authenticate_interactive(api_key: str, api_secret: str) -> str:
-    """Run Last.fm's web auth flow once and return the permanent session key."""
-    network = pylast.LastFMNetwork(api_key=api_key, api_secret=api_secret)
-    skg = pylast.SessionKeyGenerator(network)
-    url = skg.get_web_auth_url()
+class WebAuthFlow:
+    """Two-step Last.fm web authorization flow decoupled from terminal I/O."""
 
-    print(f"\nAuthorize pyscrob in your browser:\n  {url}\n")
-    webbrowser.open(url)
-    input("Press Enter AFTER clicking 'Yes, allow access' on Last.fm... ")
+    def __init__(self, api_key: str, api_secret: str) -> None:
+        network = pylast.LastFMNetwork(api_key=api_key, api_secret=api_secret)
+        self._skg = pylast.SessionKeyGenerator(network)
+        self.auth_url: str = self._skg.get_web_auth_url()
 
-    session_key: str = skg.get_web_auth_session_key(url)
-    return session_key
+    def fetch_session_key(self) -> str:
+        """Exchange the authorized token for a permanent Last.fm session key."""
+        session_key: str = self._skg.get_web_auth_session_key(self.auth_url)
+        return session_key
 
 
 class ScrobbleWorker:
-    """Background task that drains pending scrobbles from SQLite to Last.fm."""
+    """Background task that drains pending scrobbles from storage to Last.fm."""
 
     def __init__(
         self,
-        storage: Storage,
-        client: LastFmClient,
+        storage: ScrobbleStore,
+        client: ScrobbleClient,
         on_scrobble_success: Callable[[ScrobbleRecord], None] | None = None,
     ) -> None:
         self._storage = storage
@@ -92,6 +114,11 @@ class ScrobbleWorker:
         self._wake = asyncio.Event()
         self._backoff = 0.0
         self._stopped = False
+
+    @property
+    def backoff_sec(self) -> float:
+        """Current retry backoff interval in seconds (0.0 when healthy)."""
+        return self._backoff
 
     def notify(self) -> None:
         """Wake the worker immediately when a new scrobble is queued."""
@@ -111,7 +138,7 @@ class ScrobbleWorker:
         ids = [rec.id for rec in pending if rec.id is not None]
         try:
             await self._client.scrobble_batch(pending)
-        except Exception as exc:
+        except RETRIABLE_ERRORS as exc:
             log.warning("Scrobble batch failed (%d tracks); will retry: %s", len(pending), exc)
             self._storage.mark_failed(ids, str(exc))
             self._backoff = (
@@ -135,11 +162,9 @@ class ScrobbleWorker:
             ok = await self.flush_once()
 
             # If a full batch succeeded and more are waiting, loop immediately
-            if ok and self._storage.get_pending_scrobbles(limit=1):
+            if ok and self._storage.has_pending_scrobbles():
                 continue
 
-            timeout = self._backoff if self._backoff > 0 else 60.0
-            try:
+            timeout = self._backoff if self._backoff > 0 else IDLE_POLL_INTERVAL_SEC
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-            except TimeoutError:
-                pass

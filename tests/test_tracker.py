@@ -156,6 +156,21 @@ class TestScrobbleTracker(unittest.TestCase):
         self.assertEqual(active.player_name, "mpv")
         self.assertEqual(active.track.title, "Lateralus")
 
+    def test_get_active_session_falls_back_to_most_recent_paused_player(self) -> None:
+        s1 = Track(artist="Deftones", title="Feiticeira", duration_sec=190.0)
+        s2 = Track(artist="Tool", title="Lateralus", duration_sec=564.0)
+        s3 = Track(artist="Meshuggah", title="Bleed", duration_sec=442.0)
+
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-1", PlaybackStatus.PAUSED, s1))
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-2", PlaybackStatus.PAUSED, s2))
+        self.tracker.handle_snapshot(PlayerSnapshot("spotify", "src-3", PlaybackStatus.PLAYING, s3))
+        self.tracker.handle_snapshot(PlayerSnapshot("spotify", "src-3", PlaybackStatus.STOPPED, None))
+
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "mpv")
+
 
 if __name__ == "__main__":
     unittest.main()

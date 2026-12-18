@@ -1,15 +1,64 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
+from typing import TypedDict
 
 
 class PlaybackStatus(StrEnum):
-    """OS-agnostic playback states emitted by any MediaBackend"""
+    """OS-agnostic playback states emitted by any MediaBackend."""
 
     PLAYING = "Playing"
     PAUSED = "Paused"
     STOPPED = "Stopped"
+
+
+class ScrobbleStatus(StrEnum):
+    """Persistence states for queued scrobble records."""
+
+    PENDING = "pending"
+    SENT = "sent"
+
+
+class SettingKey(StrEnum):
+    """Well-known keys stored in the SQLite key-value store."""
+
+    LASTFM_API_KEY = "lastfm_api_key"
+    LASTFM_API_SECRET = "lastfm_api_secret"
+    LASTFM_SESSION_KEY = "lastfm_session_key"
+
+
+class EditRule(TypedDict):
+    """Persisted metadata override for a raw track."""
+
+    artist: str | None
+    title: str | None
+    album: str | None
+
+
+class ArtistPlayCount(TypedDict):
+    """Aggregated local play count for a single artist."""
+
+    artist: str
+    plays: int
+
+
+class RecentScrobble(TypedDict):
+    """Summary entry for a recent local scrobble."""
+
+    artist: str
+    title: str
+    status: str
+    timestamp: int
+
+
+class ScrobbleStats(TypedDict):
+    """Summary statistics returned by Storage.get_stats()."""
+
+    total_sent: int
+    pending: int
+    top_artists: list[ArtistPlayCount]
+    recent: list[RecentScrobble]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,10 +79,10 @@ class Track:
 
 @dataclass(frozen=True, slots=True)
 class PlayerSnapshot:
-    """Point-in-time state emitted by mpris.py for a specific media player."""
+    """Point-in-time playback state emitted by a MediaBackend for a specific media player."""
 
     player_name: str  # e.g. "spotify", "mpv", "firefox"
-    source_id: str     # full D-Bus name, e.g. "org.mpris.MediaPlayer2.spotify"
+    source_id: str    # backend-specific unique player identifier
     status: PlaybackStatus
     track: Track | None = None
     position_sec: float = 0.0

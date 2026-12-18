@@ -1,38 +1,63 @@
 from __future__ import annotations
 
-import asyncio
 import argparse
+import asyncio
+import getpass
 import logging
+import os
+import sys
+import webbrowser
 from collections.abc import Sequence
+
+from pyscrob.models import PlayerSnapshot, SettingKey
+
+
+def _resolve_credential(
+    env_var: str,
+    stored_value: str | None,
+    prompt: str,
+    *,
+    secret: bool = False,
+) -> str:
+    value = os.environ.get(env_var) or stored_value
+    if value:
+        return value.strip()
+    reader = getpass.getpass if secret else input
+    return reader(prompt).strip()
 
 
 def auth_cmd(args: argparse.Namespace) -> int:
-    import getpass
-    import os
-
-    from pyscrob.scrobbler import DEFAULT_API_KEY, DEFAULT_API_SECRET, authenticate_interactive
+    # Lazy imports keep CLI startup fast when pylast isn't needed
+    from pyscrob.scrobbler import WebAuthFlow
     from pyscrob.storage import Storage
 
     with Storage() as storage:
-        api_key = (
-            os.environ.get("PYSCROB_API_KEY")
-            or storage.get_kv("lastfm_api_key")
-            or DEFAULT_API_KEY
-            or input("Last.fm API key: ").strip()
+        api_key = _resolve_credential(
+            "PYSCROB_API_KEY",
+            storage.get_kv(SettingKey.LASTFM_API_KEY),
+            "Last.fm API key: ",
         )
-        api_secret = (
-            os.environ.get("PYSCROB_API_SECRET")
-            or storage.get_kv("lastfm_api_secret")
-            or DEFAULT_API_SECRET
-            or getpass.getpass("Last.fm API secret (hidden): ").strip()
+        api_secret = _resolve_credential(
+            "PYSCROB_API_SECRET",
+            storage.get_kv(SettingKey.LASTFM_API_SECRET),
+            "Last.fm API secret (hidden): ",
+            secret=True,
         )
 
-        session_key = authenticate_interactive(api_key, api_secret)
+        if not api_key or not api_secret:
+            print("Error: Last.fm API key and secret are both required.", file=sys.stderr)
+            return 1
 
-        if api_key != DEFAULT_API_KEY:
-            storage.set_kv("lastfm_api_key", api_key)
-            storage.set_kv("lastfm_api_secret", api_secret)
-        storage.set_kv("lastfm_session_key", session_key)
+        flow = WebAuthFlow(api_key, api_secret)
+        print(f"\nAuthorize pyscrob in your browser:\n  {flow.auth_url}\n")
+        webbrowser.open(flow.auth_url)
+        input("Press Enter AFTER clicking 'Yes, allow access' on Last.fm... ")
+
+        session_key = flow.fetch_session_key()
+
+        storage.set_kv(SettingKey.LASTFM_API_KEY, api_key)
+        storage.set_kv(SettingKey.LASTFM_API_SECRET, api_secret)
+        storage.set_kv(SettingKey.LASTFM_SESSION_KEY, session_key)
         print("Authenticated! Session saved to pyscrob.db.")
     return 0
 
@@ -56,43 +81,37 @@ def daemon_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_snapshot(snap: PlayerSnapshot) -> str:
+    if snap.track:
+        mins, secs = divmod(int(snap.track.duration_sec), 60)
+        return (
+            f"[{snap.player_name}] {snap.status.value:7} | "
+            f"{snap.track.artist} - {snap.track.title} "
+            f"({mins}:{secs:02d})"
+        )
+    return f"[{snap.player_name}] {snap.status.value:7} | (no track)"
+
+
 async def _run_watch() -> None:
-    from pyscrob.models import PlayerSnapshot
     from pyscrob.backends import create_backend
 
     queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
-    backend = create_backend(queue)
-    await backend.start()
-    print("Watching MPRIS players... (press C-c to stop)")
-
-    try:
+    async with create_backend(queue):
+        print("Watching media players... (press Ctrl-C to stop)")
         while True:
             snap = await queue.get()
-            if snap.track:
-                mins, secs = divmod(int(snap.track.duration_sec), 60)
-                print(
-                    f"[{snap.player_name}] {snap.status.value:7} | "
-                    f"{snap.track.artist} - {snap.track.title} "
-                    f"({mins}:{secs:02d})"
-                        )
-            else:
-                print(f"[{snap.player_name}] {snap.status.value:7} | (no track)")
-    finally:
-        await backend.stop()
+            print(_format_snapshot(snap))
 
 
 def watch_cmd(args: argparse.Namespace) -> int:
-    try:
-        asyncio.run(_run_watch())
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    asyncio.run(_run_watch())
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyscrob",
-        description="A lightweight UNIX MPRIS Last.fm CLI scrobbler tool.",
+        description="A lightweight cross-platform Last.fm CLI scrobbler tool.",
     )
     parser.add_argument(
         "-v",
@@ -103,13 +122,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    auth = subparsers.add_parser("auth", help="authenticate with Last.fm")
+    auth.set_defaults(func=auth_cmd)
+
     daemon = subparsers.add_parser("daemon", help="start the background scrobbling daemon")
     daemon.set_defaults(func=daemon_cmd)
 
     status = subparsers.add_parser("status", help="show current playback and daemon status")
     status.set_defaults(func=status_cmd)
 
-    watch = subparsers.add_parser("watch", help="debug: print live MPRIS events to stdout")
+    watch = subparsers.add_parser("watch", help="debug: print live media player events to stdout")
     watch.set_defaults(func=watch_cmd)
 
     return parser
@@ -119,7 +141,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(args.verbose)
-    return args.func(args)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return 130
 
 
 if __name__ == "__main__":
