@@ -13,7 +13,7 @@ A lightweight CLI Last.fm scrobbler written in Python, designed with cross-platf
 
 The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Linux implementation (MPRIS over D-Bus) exists at this stage**.
 
-Currently, core components like the MPRIS listener, playback tracker, SQLite storage, and Last.fm batch scrobbler are implemented. Unit tests cover the playback tracker, storage layer, and scrobbling worker using mocked dependencies. The `watch` command works today, while `daemon`, `status`, and the `auth` CLI command are still being wired up.
+Currently, core components like the MPRIS listener, playback tracker, SQLite storage, Last.fm batch scrobbler, and interactive Last.fm authentication are implemented. Unit tests cover the CLI, media backend factory, MPRIS parsing and lifecycle, cross-platform paths, playback tracker, storage layer, and scrobbling worker using mocked dependencies. The `auth` and `watch` commands work today, while `daemon` and `status` are still being wired up.
 
 ## Features
 
@@ -22,7 +22,7 @@ Currently, core components like the MPRIS listener, playback tracker, SQLite sto
 - **MPRIS Media Tracking:** Player discovery and playback metadata monitoring.
 - **Playback Tracking:** Session management and scrobble threshold calculation.
 - **Offline Queue:** SQLite-backed persistence and automatic retry mechanism.
-- **Last.fm Integration:** Batch submission with exponential backoff.
+- **Last.fm Integration:** Interactive web authentication (`pyscrob auth`) and batch submission with exponential backoff.
 - **Metadata Editing:** Core support for live editing and persistent rewrite rules.
 - **Pluggable Media Backend Interface:** Common interface for OS-specific media listeners.
 
@@ -30,7 +30,6 @@ Currently, core components like the MPRIS listener, playback tracker, SQLite sto
 
 - Background daemon and lifecycle management.
 - CLI controls for skipping, loving tracks, and editing metadata.
-- Last.fm authentication through the CLI.
 - Windows and macOS media backends.
 
 ## Requirements
@@ -60,7 +59,10 @@ This installs both `pyscrob` and `scrobble` as CLI commands.
 ## Usage
 
 ```bash
-# Stream live MPRIS player events to stdout (use -v for debug logs)
+# Authenticate with Last.fm and store the session key locally
+pyscrob auth
+
+# Stream live media player events to stdout (use -v for debug logs)
 pyscrob watch
 pyscrob -v watch
 
@@ -73,25 +75,25 @@ pyscrob status   # Show current playback and daemon status (WIP)
 
 ### Last.fm API Credentials
 
-Last.fm API credentials are intended to be provided through environment variables:
+Run `pyscrob auth` to authorize your Last.fm account. Credentials can be supplied through environment variables, loaded from previous runs, or entered interactively when prompted:
 
 ```bash
 export PYSCROB_API_KEY="your_api_key"
 export PYSCROB_API_SECRET="your_api_secret"
+pyscrob auth
 ```
 
-The authentication implementation is present internally, but the `auth` CLI subcommand is not yet exposed. These variables will be used by the authentication workflow once it is wired up.
+Once authorized in your browser, the API credentials and permanent session key are stored in the local SQLite database.
 
 ### Data Storage
 
-The SQLite database currently follows XDG conventions on Linux:
+The SQLite database path is resolved cross-platform via `paths.data_dir()`:
 
-- `$XDG_DATA_HOME/pyscrob/pyscrob.db`
-- Default: `~/.local/share/pyscrob/pyscrob.db`
+- **Linux:** `$XDG_DATA_HOME/pyscrob/pyscrob.db` (default: `~/.local/share/pyscrob/pyscrob.db`)
+- **macOS:** `~/Library/Application Support/pyscrob/pyscrob.db`
+- **Windows:** `%LOCALAPPDATA%\pyscrob\pyscrob.db`
 
-The database stores the scrobble queue, metadata rewrite rules, and key-value data, including Last.fm credentials and session information.
-
-Cross-platform path helpers are present in `paths.py`, but they have not yet been integrated into SQLite storage. Only the Linux database path described above is currently used by the application.
+The database stores the scrobble queue, metadata rewrite rules, and key-value data, including Last.fm credentials and session information. On POSIX systems, newly created database files are restricted to owner-only permissions (`0600`).
 
 ## Architecture & Data Flow
 
@@ -113,12 +115,12 @@ flowchart LR
 
 1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged` and subscribes to `PropertiesChanged` on `org.mpris.MediaPlayer2.Player`. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
 2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player source ID, applies optional metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
-3. **Persistence (`storage.py`)** — Stores three tables in `$XDG_DATA_HOME/pyscrob/pyscrob.db`:
+3. **Persistence (`storage.py`)** — Stores three tables in `pyscrob.db` under `paths.data_dir()`:
    - `scrobbles`: offline retry queue (`pending`/`sent`), attempt counts, error logs, and local play history/stats.
    - `edit_rules`: persisted case-insensitive metadata overrides.
    - `kv_store`: Last.fm API credentials and session key.
 
-   On Linux, newly created database files are restricted to owner-only permissions (`0600`).
+   On POSIX systems, newly created database files are restricted to owner-only permissions (`0600`).
 4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 and backs off exponentially when offline.
 
 ## Development
@@ -138,14 +140,18 @@ src/pyscrob/
 ├── storage.py        # SQLite storage, queue, edit rules, and KV store
 └── tracker.py        # Playback session timing and scrobble state machine
 tests/
-├── test_scrobbler.py
-├── test_storage.py
-└── test_tracker.py
+├── test_backends.py  # Platform-independent backend factory tests
+├── test_cli.py       # CLI parser, formatting, and auth validation tests
+├── test_mpris.py     # Linux MPRIS parsing and backend lifecycle tests
+├── test_paths.py     # Cross-platform path and permission tests
+├── test_scrobbler.py # ScrobbleWorker batching, backoff, and error tests
+├── test_storage.py   # SQLite queue, edit rules, stats, and KV tests
+└── test_tracker.py   # Playback timing and session state machine tests
 ```
 
 ### Running Tests
 
-Tests use Python's built-in `unittest` module with in-memory SQLite and mock clocks/clients (no network or D-Bus session required):
+Tests use Python's built-in `unittest` module with in-memory SQLite and mock clocks/clients (no network or D-Bus session required). On non-Linux systems without `dbus-fast`, MPRIS-specific tests in `test_mpris.py` are skipped automatically:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -153,7 +159,6 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-- Wire up the `auth` CLI subcommand for Last.fm authentication.
 - Implement the background `daemon` and `status` commands.
 - Add CLI controls for live track skipping, loving tracks, and metadata editing.
 - Add additional platform backends (e.g., Windows / macOS) using the `MediaBackend` interface.
