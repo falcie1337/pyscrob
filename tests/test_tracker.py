@@ -63,6 +63,100 @@ class TestScrobbleTracker(unittest.TestCase):
         self.clock.advance(200)
         self.assertEqual(self.tracker.check_scrobbles(), [])
 
+    def test_short_track_under_30s_never_scrobbles(self) -> None:
+        interlude = Track(artist="Deftones", title="Intro", duration_sec=25.0)
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, interlude))
+        self.clock.advance(25)
+        self.assertEqual(self.tracker.check_scrobbles(), [])
+
+    def test_long_track_caps_threshold_at_4_minutes(self) -> None:
+        # 10-minute track: 50% would be 300s, but Last.fm caps the threshold at 240s
+        epic = Track(artist="Deftones", title="Pink Maggit", duration_sec=600.0)
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, epic))
+        self.clock.advance(239)
+        self.assertEqual(self.tracker.check_scrobbles(), [])
+
+        self.clock.advance(1)
+        scrobbles = self.tracker.check_scrobbles()
+        self.assertEqual(len(scrobbles), 1)
+        self.assertEqual(scrobbles[0].track.title, "Pink Maggit")
+
+    def test_track_switch_flushes_outgoing_scrobble_before_tick(self) -> None:
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING))
+        self.clock.advance(160)  # Past 150s threshold, but check_scrobbles() hasn't run yet
+
+        next_song = Track(artist="Deftones", title="RX Queen", duration_sec=267.0)
+        res = self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, next_song))
+
+        self.assertEqual(len(res.scrobbles), 1)
+        self.assertEqual(res.scrobbles[0].track.title, "Be Quiet and Drive")
+        self.assertEqual(res.now_playing, next_song)
+
+    def test_stop_finalizes_and_clears_active_session(self) -> None:
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING))
+        self.clock.advance(160)
+
+        res = self.tracker.handle_snapshot(
+            PlayerSnapshot(
+                player_name="firefox",
+                source_id="org.mpris.MediaPlayer2.firefox",
+                status=PlaybackStatus.STOPPED,
+                track=None,
+            )
+        )
+        self.assertEqual(len(res.scrobbles), 1)
+        self.assertIsNone(self.tracker.get_active_session())
+
+    def test_duplicate_snapshot_preserves_timer_and_live_edit(self) -> None:
+        # Browsers often re-emit Metadata/Playing for the same track mid-song
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING))
+        self.clock.advance(100)
+        self.tracker.edit_current(title="Edited Title")
+
+        # Same raw_track arrives again -> must NOT reset elapsed time or wipe the edit
+        res = self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING))
+        self.assertIsNone(res.now_playing)
+
+        self.clock.advance(50)  # 100 + 50 = 150s
+        scrobbles = self.tracker.check_scrobbles()
+        self.assertEqual(len(scrobbles), 1)
+        self.assertEqual(scrobbles[0].track.title, "Edited Title")
+
+    def test_transform_returning_none_skips_track(self) -> None:
+        tracker = ScrobbleTracker(
+            transform=lambda t: None if "Ad" in t.title else t,
+            clock=self.clock,
+            wall_clock=lambda: 1700000000,
+        )
+        ad = Track(artist="Spotify", title="Spotify Ad", duration_sec=40.0)
+        res = tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, ad))
+        self.assertIsNone(res.now_playing)
+
+        self.clock.advance(35)
+        self.assertEqual(tracker.check_scrobbles(), [])
+
+    def test_multiple_players_tracks_active_source(self) -> None:
+        p1_song = Track(artist="Deftones", title="Feiticeira", duration_sec=190.0)
+        p2_song = Track(artist="Tool", title="Lateralus", duration_sec=564.0)
+
+        self.tracker.handle_snapshot(
+            PlayerSnapshot("firefox", "src-firefox", PlaybackStatus.PLAYING, p1_song)
+        )
+        self.clock.advance(50)
+        self.tracker.handle_snapshot(
+            PlayerSnapshot("firefox", "src-firefox", PlaybackStatus.PAUSED, p1_song)
+        )
+        self.tracker.handle_snapshot(
+            PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, p2_song)
+        )
+
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "mpv")
+        self.assertEqual(active.track.title, "Lateralus")
+
 
 if __name__ == "__main__":
     unittest.main()
+
