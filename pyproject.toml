@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pylast>=7.3.0",
-    "dbus-fast>=5.2.0; sys_platform == 'linux'"",
+    "dbus-fast>=5.2.0; sys_platform == 'linux'",
 ]
 authors = [
     {name = "Pedro Emanuel", email = "phatano666@gmail.com"}

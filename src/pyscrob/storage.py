@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+from pyscrob.paths import data_dir, restrict_permissions
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -8,13 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from pyscrob.models import ScrobbleRecord, Track
-
-
-def default_db_path() -> Path:
-    """Return $XDG_DATA_HOME/pyscrob/pyscrob.db (default: ~/.local/share/pyscrob/pyscrob.db)."""
-    xdg_data = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg_data) if xdg_data else Path.home() / ".local" / "share"
-    return base / "pyscrob" / "pyscrob.db"
 
 
 SCHEMA = """
@@ -60,13 +53,13 @@ class Storage:
         if db_path == ":memory:":
             self._conn = sqlite3.connect(":memory:")
         else:
-            path = Path(db_path) if db_path is not None else default_db_path()
+            path = Path(db_path) if db_path is not None else data_dir() / "pyscrob.db"
             path.parent.mkdir(parents=True, exist_ok=True)
             is_new = not path.exists()
             self._conn = sqlite3.connect(path)
             if is_new:
                 # Restrict DB permissions since it holds the Last.fm session key
-                os.chmod(path, 0o600)
+                restrict_permissions(path)
 
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
