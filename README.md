@@ -13,7 +13,7 @@ A lightweight CLI Last.fm scrobbler written in Python, designed with cross-platf
 
 The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Linux implementation (MPRIS over D-Bus) exists at this stage**.
 
-Currently, core components like the MPRIS listener, playback tracker, SQLite storage, Last.fm batch scrobbler, and interactive Last.fm authentication are implemented. Unit tests cover the CLI, media backend factory, MPRIS parsing and lifecycle, cross-platform paths, playback tracker, storage layer, and scrobbling worker using mocked dependencies. The `auth` and `watch` commands work today, while `daemon` and `status` are still being wired up.
+Currently, the full Linux scrobbling pipeline is implemented: MPRIS listener, playback tracker, SQLite storage, Last.fm batch scrobbler, interactive authentication, and the scrobbling daemon. Unit tests cover the CLI, daemon orchestration, media backend factory, MPRIS parsing and lifecycle, cross-platform paths, playback tracker, storage layer, and scrobbling worker using mocked dependencies. The `auth`, `daemon`, and `watch` commands work today, while IPC-backed `status` and live playback controls are next on the roadmap.
 
 ## Features
 
@@ -24,11 +24,12 @@ Currently, core components like the MPRIS listener, playback tracker, SQLite sto
 - **Offline Queue:** SQLite-backed persistence and automatic retry mechanism.
 - **Last.fm Integration:** Interactive web authentication (`pyscrob auth`) and batch submission with exponential backoff.
 - **Metadata Editing:** Core support for live editing and persistent rewrite rules.
+- **Scrobbling Daemon (`daemon.py`):** Full end-to-end orchestration of player events, Now Playing updates, periodic threshold checks, offline queuing, and graceful shutdown.
 - **Pluggable Media Backend Interface:** Common interface for OS-specific media listeners.
 
 ### Planned functionality
 
-- Background daemon and lifecycle management.
+- IPC layer and daemon lifecycle management (`status`, background service controls).
 - CLI controls for skipping, loving tracks, and editing metadata.
 - Windows and macOS media backends.
 
@@ -62,12 +63,15 @@ This installs both `pyscrob` and `scrobble` as CLI commands.
 # Authenticate with Last.fm and store the session key locally
 pyscrob auth
 
+# Run the scrobbling daemon (use -v for debug logs)
+pyscrob daemon
+pyscrob -v daemon
+
 # Stream live media player events to stdout (use -v for debug logs)
 pyscrob watch
 pyscrob -v watch
 
 # In-progress commands
-pyscrob daemon   # Run the background scrobbling daemon (WIP)
 pyscrob status   # Show current playback and daemon status (WIP)
 ```
 
@@ -99,7 +103,7 @@ The database stores the scrobble queue, metadata rewrite rules, and key-value da
 
 `pyscrob` is split into decoupled layers communicating through normalized data models (`Track`, `PlayerSnapshot`, and `ScrobbleRecord`).
 
-The following diagram illustrates the intended data flow between the application's core components. Full daemon integration is still under development.
+The following diagram illustrates the data flow orchestrated by `ScrobbleDaemon` (`daemon.py`) across the application's core components:
 
 ```mermaid
 flowchart LR
@@ -134,6 +138,7 @@ src/pyscrob/
 │   ├── base.py       # MediaBackend protocol
 │   └── mpris.py      # Linux D-Bus MPRIS listener
 ├── cli.py            # CLI entry point and subcommands
+├── daemon.py         # End-to-end scrobbling daemon orchestration
 ├── models.py         # Core data models (Track, PlayerSnapshot, ScrobbleRecord)
 ├── paths.py          # Cross-platform config, data, and runtime paths
 ├── scrobbler.py      # Last.fm client, auth flow, and batch worker
@@ -141,7 +146,8 @@ src/pyscrob/
 └── tracker.py        # Playback session timing and scrobble state machine
 tests/
 ├── test_backends.py  # Platform-independent backend factory tests
-├── test_cli.py       # CLI parser, formatting, and auth validation tests
+├── test_cli.py       # CLI parser, formatting, auth, and daemon command tests
+├── test_daemon.py    # End-to-end ScrobbleDaemon orchestration tests
 ├── test_mpris.py     # Linux MPRIS parsing and backend lifecycle tests
 ├── test_paths.py     # Cross-platform path and permission tests
 ├── test_scrobbler.py # ScrobbleWorker batching, backoff, and error tests
@@ -159,7 +165,7 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-- Implement the background `daemon` and `status` commands.
+- Add IPC transport and wire up the `status` command for querying the running daemon.
 - Add CLI controls for live track skipping, loving tracks, and metadata editing.
 - Add additional platform backends (e.g., Windows / macOS) using the `MediaBackend` interface.
 

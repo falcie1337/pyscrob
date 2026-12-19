@@ -97,7 +97,13 @@ def status_cmd(args: argparse.Namespace) -> int:
 
 
 def daemon_cmd(args: argparse.Namespace) -> int:
-    print("Daemon: not wired yet")
+    from pyscrob.daemon import DaemonConfigError, run_daemon
+
+    try:
+        asyncio.run(run_daemon())
+    except (DaemonConfigError, NotImplementedError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -156,6 +156,25 @@ class TestCli(unittest.TestCase):
                     self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_API_SECRET))
                     self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_SESSION_KEY))
 
+    def test_daemon_cmd_reports_missing_auth_and_unsupported_platform(self) -> None:
+        from pyscrob.daemon import DaemonConfigError
+
+        args = cli.build_parser().parse_args(["daemon"])
+        for exc, expected in (
+            (DaemonConfigError("Run 'pyscrob auth' first."), "pyscrob auth"),
+            (NotImplementedError("No media backend implemented"), "No media backend"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                stderr = io.StringIO()
+                with (
+                    patch("pyscrob.daemon.run_daemon", side_effect=exc),
+                    redirect_stderr(stderr),
+                ):
+                    exit_code = cli.daemon_cmd(args)
+
+                self.assertEqual(exit_code, 1)
+                self.assertIn(expected, stderr.getvalue())
+
     def test_main_handles_keyboard_interrupt_cleanly(self) -> None:
         stdout = io.StringIO()
         with (
