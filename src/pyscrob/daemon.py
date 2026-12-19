@@ -113,6 +113,8 @@ class ScrobbleDaemon:
         )
         self._worker = worker or ScrobbleWorker(store, client)
         self._stop_event = asyncio.Event()
+        self._now_playing_task: asyncio.Task[None] | None = None
+        self._fatal_error: BaseException | None = None
 
     @property
     def tracker(self) -> ScrobbleTracker:
@@ -152,16 +154,31 @@ class ScrobbleDaemon:
             else:
                 log.warning("Failed to update Now Playing (%s - %s): %s", track.artist, track.title, exc)
 
-    async def _dispatch_result(self, result: TrackerResult) -> None:
+    def _on_now_playing_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            self._fatal_error = exc
+            self._stop_event.set()
+
+    def _dispatch_now_playing(self, track: Track) -> None:
+        """Send Now Playing without blocking snapshot processing; latest track wins."""
+        if self._now_playing_task is not None and not self._now_playing_task.done():
+            self._now_playing_task.cancel()
+        task = asyncio.create_task(self._send_now_playing(track), name="daemon-now-playing")
+        task.add_done_callback(self._on_now_playing_done)
+        self._now_playing_task = task
+
+    def _dispatch_result(self, result: TrackerResult) -> None:
         self._enqueue_scrobbles(result.scrobbles)
         if result.now_playing is not None:
-            await self._send_now_playing(result.now_playing)
+            self._dispatch_now_playing(result.now_playing)
 
     async def _snapshot_loop(self) -> None:
         while not self._stop_event.is_set():
             snapshot = await self._queue.get()
             result = self._tracker.handle_snapshot(snapshot)
-            await self._dispatch_result(result)
+            self._dispatch_result(result)
 
     async def _threshold_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -211,6 +228,8 @@ class ScrobbleDaemon:
             finally:
                 self._stop_event.set()
                 self._worker.stop()
+                if self._now_playing_task is not None:
+                    all_tasks.add(self._now_playing_task)
                 for task in all_tasks:
                     if not task.done():
                         task.cancel()
@@ -218,6 +237,9 @@ class ScrobbleDaemon:
 
                 # Flush any tracks that crossed the threshold before final shutdown
                 self._enqueue_scrobbles(self._tracker.check_scrobbles())
+
+            if self._fatal_error is not None:
+                raise self._fatal_error
 
         log.info("pyscrob daemon stopped.")
 

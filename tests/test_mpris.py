@@ -1,7 +1,7 @@
 import asyncio
 import importlib.util
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pyscrob.backends import create_backend
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, Track
@@ -9,9 +9,10 @@ from pyscrob.models import PlaybackStatus, PlayerSnapshot, Track
 if importlib.util.find_spec("dbus_fast") is None:
     raise unittest.SkipTest("dbus-fast is not installed; skipping Linux MPRIS tests")
 
-from dbus_fast import Variant  # noqa: E402
+from dbus_fast import DBusError, Variant  # noqa: E402
 
 from pyscrob.backends.mpris import (  # noqa: E402
+    PLAYER_IFACE,
     MprisBackend,
     extract_player_name,
     parse_metadata,
@@ -218,6 +219,166 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(entered, backend)
 
         self.assertEqual(events, ["start", "stop"])
+
+    async def test_refresh_player_catches_missed_track_switch_and_ignores_position_only_ticks(
+        self,
+    ) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.spotify"
+        song1 = Track(artist="Crush 40", title="Open Your Heart", duration_sec=313.0)
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="spotify",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=song1,
+            position_sec=10.0,
+        )
+
+        props_iface = MagicMock()
+        # First poll: Position moved to 120s, but status & track are unchanged -> no snapshot
+        props_iface.call_get_all = AsyncMock(
+            return_value={
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Crush 40"]),
+                        "xesam:title": Variant("s", "Open Your Heart"),
+                        "mpris:length": Variant("x", 313_000_000),
+                    },
+                ),
+                "Position": Variant("x", 120_000_000),
+            }
+        )
+        backend._callbacks[bus_name] = (props_iface, MagicMock())
+
+        await backend._refresh_player(bus_name)
+        self.assertTrue(queue.empty())
+
+        # Second poll: track switched silently without PropertiesChanged -> emits new snapshot
+        props_iface.call_get_all = AsyncMock(
+            return_value={
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["SEGA SOUND TEAM"]),
+                        "xesam:title": Variant("s", "CRISIS CITY : ACT2"),
+                        "mpris:length": Variant("x", 210_000_000),
+                    },
+                ),
+                "Position": Variant("x", 2_000_000),
+            }
+        )
+        await backend._refresh_player(bus_name)
+        snap = queue.get_nowait()
+        self.assertEqual(snap.status, PlaybackStatus.PLAYING)
+        self.assertIsNotNone(snap.track)
+        assert snap.track is not None
+        self.assertEqual(snap.track.title, "CRISIS CITY : ACT2")
+
+        # DBusError during refresh is swallowed cleanly
+        props_iface.call_get_all = AsyncMock(
+            side_effect=DBusError("org.freedesktop.DBus.Error.NoReply", "timed out")
+        )
+        await backend._refresh_player(bus_name)
+        self.assertTrue(queue.empty())
+
+    async def test_invalidated_metadata_property_triggers_refresh(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.firefox"
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="firefox",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=Track(artist="Old", title="Track", duration_sec=180.0),
+        )
+
+        props_iface = MagicMock()
+        props_iface.call_get_all = AsyncMock(
+            return_value={
+                "PlaybackStatus": Variant("s", "Stopped"),
+                "Metadata": Variant("a{sv}", {}),
+            }
+        )
+        backend._subscribe_player(bus_name, props_iface)
+        _, callback = backend._callbacks[bus_name]
+
+        # Simulate D-Bus PropertiesChanged with empty `changed` and `invalidated=["Metadata"]`
+        callback(PLAYER_IFACE, {}, ["Metadata"])
+        await asyncio.gather(*list(backend._tasks))
+
+        snap = queue.get_nowait()
+        self.assertEqual(snap.status, PlaybackStatus.STOPPED)
+        self.assertIsNone(snap.track)
+
+    async def test_stale_refresh_reply_does_not_overwrite_newer_signal(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.spotify_player"
+        old_track = Track(artist="Jun Senoue", title="Won't Stop, Just Go!", duration_sec=200.0)
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="spotify_player",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=old_track,
+        )
+
+        get_all_started = asyncio.Event()
+        release_get_all = asyncio.Event()
+
+        async def slow_stale_get_all(_iface: str) -> dict[str, Variant]:
+            get_all_started.set()
+            await release_get_all.wait()
+            return {
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Jun Senoue"]),
+                        "xesam:title": Variant("s", "Won't Stop, Just Go!"),
+                        "mpris:length": Variant("x", 200_000_000),
+                    },
+                ),
+            }
+
+        props_iface = MagicMock()
+        props_iface.call_get_all = slow_stale_get_all
+        backend._callbacks[bus_name] = (props_iface, MagicMock())
+
+        # Start in-flight refresh that will return the stale old track
+        refresh_task = asyncio.create_task(backend._refresh_player(bus_name))
+        await asyncio.wait_for(get_all_started.wait(), timeout=1.0)
+
+        # Meanwhile, a fresher signal arrives with the new track
+        backend._handle_properties_changed(
+            bus_name,
+            {
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["SEGA SOUND TEAM"]),
+                        "xesam:title": Variant("s", "Theme of E-102"),
+                        "mpris:length": Variant("x", 240_000_000),
+                    },
+                )
+            },
+        )
+        first_snap = queue.get_nowait()
+        self.assertIsNotNone(first_snap.track)
+        assert first_snap.track is not None
+        self.assertEqual(first_snap.track.title, "Theme of E-102")
+
+        # Now let the stale GetAll reply arrive -> must be discarded!
+        release_get_all.set()
+        await asyncio.wait_for(refresh_task, timeout=1.0)
+        self.assertTrue(queue.empty())
+        current = backend._snapshots[bus_name]
+        self.assertIsNotNone(current.track)
+        assert current.track is not None
+        self.assertEqual(current.track.title, "Theme of E-102")
 
 
 if __name__ == "__main__":

@@ -264,6 +264,41 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(self.backend.stopped)
 
+    async def test_slow_now_playing_does_not_block_newer_snapshots(self) -> None:
+        first_started = asyncio.Event()
+        first_cancelled = asyncio.Event()
+        second_done = asyncio.Event()
+
+        class SlowFirstClient(FakeDaemonClient):
+            async def update_now_playing(self, track: Track) -> None:
+                if track.title == "Track 1":
+                    first_started.set()
+                    try:
+                        await asyncio.sleep(10.0)
+                    except asyncio.CancelledError:
+                        first_cancelled.set()
+                        raise
+                self.now_playing.append(track)
+                second_done.set()
+
+        client = SlowFirstClient()
+        daemon = self._make_daemon(client)
+        t1 = Track(artist="Artist", title="Track 1", duration_sec=200.0)
+        t2 = Track(artist="Artist", title="Track 2", duration_sec=200.0)
+
+        run_task = asyncio.create_task(daemon.run())
+        self.backend.emit(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, t1))
+        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+
+        # Emit Track 2 while Track 1's Now Playing is still hung -> must cancel Track 1 & send Track 2
+        self.backend.emit(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, t2))
+        await asyncio.wait_for(first_cancelled.wait(), timeout=1.0)
+        await asyncio.wait_for(second_done.wait(), timeout=1.0)
+        self.assertEqual(client.now_playing, [t2])
+
+        daemon.request_stop()
+        await asyncio.wait_for(run_task, timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

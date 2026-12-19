@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from dataclasses import replace
 from typing import Any, Self
 
@@ -17,6 +18,7 @@ MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 USEC_PER_SEC = 1_000_000.0
+DEFAULT_POLL_INTERVAL_SEC = 2.0
 
 _MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
 
@@ -77,17 +79,31 @@ class MprisBackend:
         queue: asyncio.Queue[PlayerSnapshot],
         allowed_players: set[str] | None = None,
         ignored_players: set[str] | None = None,
+        poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
     ) -> None:
         self.queue = queue
         self.allowed_players = (
             {p.lower() for p in allowed_players} if allowed_players is not None else None
         )
         self.ignored_players = {p.lower() for p in ignored_players} if ignored_players else set()
+        self._poll_interval_sec = poll_interval_sec
 
         self._bus: MessageBus | None = None
         self._snapshots: dict[str, PlayerSnapshot] = {}
         self._callbacks: dict[str, tuple[Any, Any]] = {}
+        self._versions: dict[str, int] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    def _bump_version(self, bus_name: str) -> int:
+        version = self._versions.get(bus_name, 0) + 1
+        self._versions[bus_name] = version
+        return version
+
+    def _spawn_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+        return task
 
     async def __aenter__(self) -> Self:
         try:
@@ -122,6 +138,9 @@ class MprisBackend:
             if name.startswith(MPRIS_PREFIX):
                 await self._attach_player(name)
 
+        if self._poll_interval_sec > 0:
+            self._spawn_task(self._poll_loop())
+
     async def stop(self) -> None:
         """Cancel pending tasks, clear subscriptions, and cleanly disconnect from D-Bus."""
         tasks = list(self._tasks)
@@ -135,6 +154,7 @@ class MprisBackend:
             props_iface.off_properties_changed(callback)
         self._callbacks.clear()
         self._snapshots.clear()
+        self._versions.clear()
 
         if self._bus is not None:
             self._bus.disconnect()
@@ -144,17 +164,53 @@ class MprisBackend:
         if not name.startswith(MPRIS_PREFIX):
             return
 
+        log.debug(
+            "MPRIS NameOwnerChanged [%s]: old=%s new=%s",
+            name,
+            old_owner or "<none>",
+            new_owner or "<none>",
+        )
         if old_owner:
             self._detach_player(name)
         if new_owner:
-            task = asyncio.create_task(self._attach_player(name))
-            self._tasks.add(task)
-            task.add_done_callback(self._on_task_done)
+            self._spawn_task(self._attach_player(name))
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
             log.warning("Unexpected error in background MPRIS task: %s", exc, exc_info=exc)
+
+    async def _poll_loop(self) -> None:
+        """Reconcile attached players periodically in case a player drops PropertiesChanged."""
+        while True:
+            await asyncio.sleep(self._poll_interval_sec)
+            for bus_name in list(self._callbacks):
+                await self._refresh_player(bus_name)
+
+    async def _refresh_player(self, bus_name: str) -> None:
+        entry = self._callbacks.get(bus_name)
+        current = self._snapshots.get(bus_name)
+        if entry is None or current is None:
+            return
+
+        version_before = self._versions.get(bus_name, 0)
+        props_iface, _ = entry
+        try:
+            props = await props_iface.call_get_all(PLAYER_IFACE)
+        except DBusError as exc:
+            log.debug("Could not refresh %s: %s", bus_name, exc)
+            return
+
+        # Discard stale GetAll response if a fresher signal/attach/detach arrived while in flight
+        if self._versions.get(bus_name, 0) != version_before:
+            return
+
+        self._apply_state_update(
+            bus_name,
+            new_status=parse_mpris_status(_get_unwrapped(props, "PlaybackStatus")),
+            new_track=parse_metadata(_get_unwrapped(props, "Metadata")),
+            source="refresh",
+        )
 
     def _build_initial_snapshot(
         self,
@@ -176,8 +232,13 @@ class MprisBackend:
             changed: dict[str, Variant],
             invalidated: list[str],
         ) -> None:
-            if interface_name == PLAYER_IFACE:
+            if interface_name != PLAYER_IFACE:
+                return
+            if changed:
                 self._handle_properties_changed(bus_name, changed)
+            if "PlaybackStatus" in invalidated or "Metadata" in invalidated:
+                log.debug("MPRIS invalidated [%s]: %s", bus_name, invalidated)
+                self._spawn_task(self._refresh_player(bus_name))
 
         props_iface.on_properties_changed(on_props_changed)
         self._callbacks[bus_name] = (props_iface, on_props_changed)
@@ -201,10 +262,43 @@ class MprisBackend:
             return
 
         snapshot = self._build_initial_snapshot(bus_name, player_name, initial)
+        self._bump_version(bus_name)
         self._snapshots[bus_name] = snapshot
         self.queue.put_nowait(snapshot)
         self._subscribe_player(bus_name, props_iface)
-        log.info("Attached to MPRIS player: %s (%s)", player_name, bus_name)
+        log.info(
+            "Attached to MPRIS player: %s (%s) [%s | %s]",
+            player_name,
+            bus_name,
+            snapshot.status.value,
+            f"{snapshot.track.artist} - {snapshot.track.title}" if snapshot.track else "(no track)",
+        )
+
+    def _apply_state_update(
+        self,
+        bus_name: str,
+        *,
+        new_status: PlaybackStatus,
+        new_track: Track | None,
+        source: str,
+    ) -> None:
+        current = self._snapshots.get(bus_name)
+        if current is None:
+            return
+
+        snapshot = replace(current, status=new_status, track=new_track)
+        if snapshot == current:
+            return
+
+        self._snapshots[bus_name] = snapshot
+        log.debug(
+            "MPRIS snapshot (%s) [%s]: %s | %s",
+            source,
+            snapshot.player_name,
+            snapshot.status.value,
+            f"{snapshot.track.artist} - {snapshot.track.title}" if snapshot.track else "(no track)",
+        )
+        self.queue.put_nowait(snapshot)
 
     def _handle_properties_changed(self, bus_name: str, changed: dict[str, Variant]) -> None:
         if "PlaybackStatus" not in changed and "Metadata" not in changed:
@@ -213,6 +307,7 @@ class MprisBackend:
         if current is None:
             return
 
+        self._bump_version(bus_name)
         new_status = (
             parse_mpris_status(_get_unwrapped(changed, "PlaybackStatus"))
             if "PlaybackStatus" in changed
@@ -223,15 +318,15 @@ class MprisBackend:
             if "Metadata" in changed
             else current.track
         )
-
-        snapshot = replace(current, status=new_status, track=new_track)
-        if snapshot == current:
-            return
-
-        self._snapshots[bus_name] = snapshot
-        self.queue.put_nowait(snapshot)
+        self._apply_state_update(
+            bus_name,
+            new_status=new_status,
+            new_track=new_track,
+            source="signal",
+        )
 
     def _detach_player(self, bus_name: str) -> None:
+        self._bump_version(bus_name)
         entry = self._callbacks.pop(bus_name, None)
         if entry is not None:
             props_iface, callback = entry
