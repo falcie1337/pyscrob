@@ -26,9 +26,26 @@ def _resolve_credential(
     return reader(prompt).strip()
 
 
+def _format_auth_error(exc: Exception) -> str:
+    import pylast
+
+    from pyscrob.scrobbler import AUTH_WS_CODES, ws_error_code
+
+    if isinstance(exc, pylast.WSError):
+        code = ws_error_code(exc)
+        if code in {pylast.STATUS_TOKEN_UNAUTHORIZED, pylast.STATUS_TOKEN_EXPIRED}:
+            return f"Authorization was not approved or expired on Last.fm: {exc}"
+        if code in AUTH_WS_CODES:
+            return f"Last.fm rejected your API credentials: {exc}"
+        return f"Last.fm authentication error: {exc}"
+    if isinstance(exc, (pylast.NetworkError, OSError, TimeoutError)):
+        return f"Could not reach Last.fm (network error): {exc}"
+    return f"Last.fm authentication failed: {exc}"
+
+
 def auth_cmd(args: argparse.Namespace) -> int:
     # Lazy imports keep CLI startup fast when pylast isn't needed
-    from pyscrob.scrobbler import WebAuthFlow
+    from pyscrob.scrobbler import HANDLED_SCROBBLE_ERRORS, WebAuthFlow
     from pyscrob.storage import Storage
 
     with Storage() as storage:
@@ -48,12 +65,15 @@ def auth_cmd(args: argparse.Namespace) -> int:
             print("Error: Last.fm API key and secret are both required.", file=sys.stderr)
             return 1
 
-        flow = WebAuthFlow(api_key, api_secret)
-        print(f"\nAuthorize pyscrob in your browser:\n  {flow.auth_url}\n")
-        webbrowser.open(flow.auth_url)
-        input("Press Enter AFTER clicking 'Yes, allow access' on Last.fm... ")
-
-        session_key = flow.fetch_session_key()
+        try:
+            flow = WebAuthFlow(api_key, api_secret)
+            print(f"\nAuthorize pyscrob in your browser:\n  {flow.auth_url}\n")
+            webbrowser.open(flow.auth_url)
+            input("Press Enter AFTER clicking 'Yes, allow access' on Last.fm... ")
+            session_key = flow.fetch_session_key()
+        except HANDLED_SCROBBLE_ERRORS as exc:
+            print(f"Error: {_format_auth_error(exc)}", file=sys.stderr)
+            return 1
 
         storage.set_kv(SettingKey.LASTFM_API_KEY, api_key)
         storage.set_kv(SettingKey.LASTFM_API_SECRET, api_secret)

@@ -38,6 +38,7 @@ class PlaySession:
     resumed_at: float | None = None  # Monotonic timestamp of last transition to Playing
     scrobbled: bool = False
     skipped: bool = False
+    last_active_seq: int = 0         # Monotonic interaction order for multi-player selection
 
     def current_elapsed(self, now: float) -> float:
         if self.resumed_at is None:
@@ -119,7 +120,11 @@ class ScrobbleTracker:
         self._clock = clock
         self._wall_clock = wall_clock
         self._sessions: dict[str, PlaySession] = {}
-        self._active_source_id: str | None = None
+        self._seq: int = 0
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
 
     def handle_snapshot(self, snapshot: PlayerSnapshot) -> TrackerResult:
         """Process an incoming PlayerSnapshot from a MediaBackend."""
@@ -146,13 +151,13 @@ class ScrobbleTracker:
         ]
 
     def get_active_session(self) -> PlaySession | None:
-        """Return the currently playing session, or the most recent paused one."""
-        if self._active_source_id and self._active_source_id in self._sessions:
-            return self._sessions[self._active_source_id]
-        for session in self._sessions.values():
-            if session.status == PlaybackStatus.PLAYING:
-                return session
-        return next(reversed(self._sessions.values()), None)
+        """Return the most recently active playing session, or most recently active paused one."""
+        if not self._sessions:
+            return None
+        return max(
+            self._sessions.values(),
+            key=lambda s: (s.status == PlaybackStatus.PLAYING, s.last_active_seq),
+        )
 
     def skip_current(self) -> PlaySession | None:
         """Suppress scrobbling for the active track (triggered by `pyscrob skip`)."""
@@ -186,8 +191,6 @@ class ScrobbleTracker:
         if (record := existing.finalize(now)) is not None:
             result.scrobbles.append(record)
         del self._sessions[source_id]
-        if self._active_source_id == source_id:
-            self._active_source_id = None
 
     def _handle_same_track(
         self,
@@ -196,11 +199,18 @@ class ScrobbleTracker:
         now: float,
         result: TrackerResult,
     ) -> None:
-        was_playing = session.status == PlaybackStatus.PLAYING
+        old_status = session.status
         session.status = snapshot.status
+        if snapshot.status != old_status:
+            session.last_active_seq = self._next_seq()
 
         if snapshot.status == PlaybackStatus.PLAYING:
-            self._activate_playing(session, now, result, emit_now_playing=not was_playing)
+            self._activate_playing(
+                session,
+                now,
+                result,
+                emit_now_playing=(old_status != PlaybackStatus.PLAYING),
+            )
         elif (record := session.finalize(now)) is not None:
             result.scrobbles.append(record)
 
@@ -224,6 +234,7 @@ class ScrobbleTracker:
             status=snapshot.status,
             started_at=self._wall_clock(),
             skipped=cleaned is None,
+            last_active_seq=self._next_seq(),
         )
 
         if snapshot.status == PlaybackStatus.PLAYING:
@@ -240,7 +251,6 @@ class ScrobbleTracker:
         emit_now_playing: bool,
     ) -> None:
         session.resume_timer(now)
-        self._active_source_id = session.source_id
         if emit_now_playing and not session.skipped:
             result.now_playing = session.track
 

@@ -79,7 +79,9 @@ class MprisBackend:
         ignored_players: set[str] | None = None,
     ) -> None:
         self.queue = queue
-        self.allowed_players = {p.lower() for p in allowed_players} if allowed_players else None
+        self.allowed_players = (
+            {p.lower() for p in allowed_players} if allowed_players is not None else None
+        )
         self.ignored_players = {p.lower() for p in ignored_players} if ignored_players else set()
 
         self._bus: MessageBus | None = None

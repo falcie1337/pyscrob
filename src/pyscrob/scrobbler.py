@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Sequence
+from enum import StrEnum
 from typing import Any, Protocol
 
 import pylast
@@ -17,11 +18,60 @@ MAX_BACKOFF_SEC = 300.0
 IDLE_POLL_INTERVAL_SEC = 60.0
 BATCH_LIMIT = 50  # Last.fm track.scrobble max batch size
 
-RETRIABLE_ERRORS: tuple[type[Exception], ...] = (
+TRANSIENT_WS_CODES: frozenset[int] = frozenset({
+    pylast.STATUS_OPERATION_FAILED,         # 8
+    pylast.STATUS_OFFLINE,                  # 11
+    pylast.STATUS_TEMPORARILY_UNAVAILABLE,  # 16
+    pylast.STATUS_RATE_LIMIT_EXCEEDED,      # 29
+})
+
+AUTH_WS_CODES: frozenset[int] = frozenset({
+    pylast.STATUS_AUTH_FAILED,        # 4
+    pylast.STATUS_INVALID_SK,         # 9
+    pylast.STATUS_INVALID_API_KEY,    # 10
+    pylast.STATUS_INVALID_SIGNATURE,  # 13
+    pylast.STATUS_API_KEY_SUSPENDED,  # 26
+})
+
+HANDLED_SCROBBLE_ERRORS: tuple[type[Exception], ...] = (
     pylast.PyLastError,
     OSError,
     TimeoutError,
 )
+
+
+class FailureKind(StrEnum):
+    """Classification of Last.fm submission failures."""
+
+    TRANSIENT = "transient"  # Network/outage/rate-limit: retry with exponential backoff
+    AUTH = "auth"            # Invalid/revoked credentials: keep tracks pending, stop worker
+    PERMANENT = "permanent"  # Rejected payload/method: mark rows failed so queue stays unblocked
+
+
+def ws_error_code(exc: pylast.WSError) -> int | None:
+    """Normalize pylast.WSError status codes (XML attribute strings or ints) to int."""
+    raw = exc.get_id()
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and (stripped := raw.strip()).isdigit():
+        return int(stripped)
+    return None
+
+
+def classify_scrobble_error(exc: Exception) -> FailureKind | None:
+    """Classify a submission exception, or return None if it is an unexpected bug."""
+    if isinstance(exc, (pylast.NetworkError, pylast.MalformedResponseError, OSError, TimeoutError)):
+        return FailureKind.TRANSIENT
+    if isinstance(exc, pylast.WSError):
+        code = ws_error_code(exc)
+        if code in TRANSIENT_WS_CODES:
+            return FailureKind.TRANSIENT
+        if code in AUTH_WS_CODES:
+            return FailureKind.AUTH
+        return FailureKind.PERMANENT
+    if isinstance(exc, pylast.PyLastError):
+        return FailureKind.TRANSIENT
+    return None
 
 
 class ScrobbleClient(Protocol):
@@ -40,6 +90,8 @@ class ScrobbleStore(Protocol):
     def mark_sent(self, record_ids: Sequence[int]) -> None: ...
 
     def mark_failed(self, record_ids: Sequence[int], error: str) -> None: ...
+
+    def mark_permanently_failed(self, record_ids: Sequence[int], error: str) -> None: ...
 
 
 def _record_to_payload(record: ScrobbleRecord) -> dict[str, Any]:
@@ -114,11 +166,17 @@ class ScrobbleWorker:
         self._wake = asyncio.Event()
         self._backoff = 0.0
         self._stopped = False
+        self._auth_failed = False
 
     @property
     def backoff_sec(self) -> float:
         """Current retry backoff interval in seconds (0.0 when healthy)."""
         return self._backoff
+
+    @property
+    def auth_failed(self) -> bool:
+        """True if Last.fm rejected credentials and re-authentication is required."""
+        return self._auth_failed
 
     def notify(self) -> None:
         """Wake the worker immediately when a new scrobble is queued."""
@@ -127,6 +185,42 @@ class ScrobbleWorker:
     def stop(self) -> None:
         self._stopped = True
         self._wake.set()
+
+    def _handle_batch_error(
+        self,
+        exc: Exception,
+        pending: Sequence[ScrobbleRecord],
+        ids: Sequence[int],
+    ) -> bool:
+        kind = classify_scrobble_error(exc)
+        if kind is FailureKind.AUTH:
+            log.error(
+                "Last.fm authentication failed (%s). %d track(s) remain queued; "
+                "run 'pyscrob auth' to re-authenticate.",
+                exc,
+                len(pending),
+            )
+            self._storage.mark_failed(ids, str(exc))
+            self._auth_failed = True
+            self.stop()
+            return False
+
+        if kind is FailureKind.PERMANENT:
+            log.error(
+                "Scrobble batch permanently rejected (%d tracks); marking failed: %s",
+                len(pending),
+                exc,
+            )
+            self._storage.mark_permanently_failed(ids, str(exc))
+            self._backoff = 0.0
+            return True
+
+        log.warning("Scrobble batch failed (%d tracks); will retry: %s", len(pending), exc)
+        self._storage.mark_failed(ids, str(exc))
+        self._backoff = (
+            BASE_BACKOFF_SEC if self._backoff == 0.0 else min(self._backoff * 2, MAX_BACKOFF_SEC)
+        )
+        return False
 
     async def flush_once(self) -> bool:
         """Try to send one batch of pending scrobbles. Returns True if queue made progress or was empty."""
@@ -138,13 +232,8 @@ class ScrobbleWorker:
         ids = [rec.id for rec in pending if rec.id is not None]
         try:
             await self._client.scrobble_batch(pending)
-        except RETRIABLE_ERRORS as exc:
-            log.warning("Scrobble batch failed (%d tracks); will retry: %s", len(pending), exc)
-            self._storage.mark_failed(ids, str(exc))
-            self._backoff = (
-                BASE_BACKOFF_SEC if self._backoff == 0.0 else min(self._backoff * 2, MAX_BACKOFF_SEC)
-            )
-            return False
+        except HANDLED_SCROBBLE_ERRORS as exc:
+            return self._handle_batch_error(exc, pending, ids)
 
         self._storage.mark_sent(ids)
         self._backoff = 0.0

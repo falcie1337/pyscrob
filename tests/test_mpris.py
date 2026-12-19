@@ -100,6 +100,10 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed_backend._is_player_allowed("spotify"))
         self.assertFalse(allowed_backend._is_player_allowed("firefox"))
 
+        empty_whitelist = MprisBackend(queue, allowed_players=set())
+        self.assertFalse(empty_whitelist._is_player_allowed("spotify"))
+        self.assertFalse(empty_whitelist._is_player_allowed("mpv"))
+
         ignored_backend = MprisBackend(queue, ignored_players={"Chromium"})
         self.assertFalse(ignored_backend._is_player_allowed("chromium"))
         self.assertTrue(ignored_backend._is_player_allowed("mpv"))

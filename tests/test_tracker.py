@@ -171,6 +171,73 @@ class TestScrobbleTracker(unittest.TestCase):
         assert active is not None
         self.assertEqual(active.player_name, "mpv")
 
+    def test_simultaneous_playback_pausing_one_targets_remaining_playing_player(self) -> None:
+        s1 = Track(artist="Deftones", title="Feiticeira", duration_sec=190.0)
+        s2 = Track(artist="Tool", title="Lateralus", duration_sec=564.0)
+
+        # Firefox starts playing, then MPV starts playing -> MPV is active
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PLAYING, s1))
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, s2))
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "mpv")
+
+        # MPV pauses while Firefox is still playing -> skip must target Firefox
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PAUSED, s2))
+        skipped = self.tracker.skip_current()
+        self.assertIsNotNone(skipped)
+        assert skipped is not None
+        self.assertEqual(skipped.player_name, "firefox")
+        self.assertTrue(skipped.skipped)
+
+        # Firefox now pauses too -> most recently paused (Firefox) is active, NOT insertion order
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PAUSED, s1))
+        active_paused = self.tracker.get_active_session()
+        self.assertIsNotNone(active_paused)
+        assert active_paused is not None
+        self.assertEqual(active_paused.player_name, "firefox")
+
+    def test_duplicate_snapshot_does_not_steal_active_player_focus(self) -> None:
+        s1 = Track(artist="Deftones", title="Feiticeira", duration_sec=190.0)
+        s2 = Track(artist="Tool", title="Lateralus", duration_sec=564.0)
+
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PLAYING, s1))
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, s2))
+
+        # Noisy duplicate PLAYING snapshot from Firefox must not steal focus from MPV
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PLAYING, s1))
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "mpv")
+
+    def test_resuming_and_pausing_earlier_player_updates_paused_recency(self) -> None:
+        s1 = Track(artist="Deftones", title="Feiticeira", duration_sec=190.0)
+        s2 = Track(artist="Tool", title="Lateralus", duration_sec=564.0)
+
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PAUSED, s1))
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PAUSED, s2))
+
+        # Resume then re-pause Firefox -> Firefox is now the most recently interacted paused session
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PLAYING, s1))
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PAUSED, s1))
+
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "firefox")
+
+        # Stopping Firefox falls back to MPV; stopping MPV leaves None
+        self.tracker.handle_snapshot(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.STOPPED, None))
+        active = self.tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.player_name, "mpv")
+
+        self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.STOPPED, None))
+        self.assertIsNone(self.tracker.get_active_session())
+
 
 if __name__ == "__main__":
     unittest.main()

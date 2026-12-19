@@ -18,6 +18,7 @@ class ScrobbleStatus(StrEnum):
 
     PENDING = "pending"
     SENT = "sent"
+    FAILED = "failed"
 
 
 class SettingKey(StrEnum):

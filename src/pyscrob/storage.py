@@ -177,6 +177,14 @@ class Storage:
             record_ids,
         )
 
+    def mark_permanently_failed(self, record_ids: Sequence[int], error: str) -> None:
+        """Mark scrobbles as permanently failed so unrecoverable payloads stop retrying."""
+        self._update_scrobbles_by_ids(
+            "status = ?, attempts = attempts + 1, last_error = ?",
+            (ScrobbleStatus.FAILED, error),
+            record_ids,
+        )
+
     # --- Persisted Manual Edit Rules (`pyscrob edit --save`) ---
 
     def save_edit_rule(

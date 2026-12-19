@@ -2,8 +2,17 @@ import asyncio
 import unittest
 from collections.abc import Sequence
 
+import pylast
+
 from pyscrob.models import ScrobbleRecord, Track
-from pyscrob.scrobbler import BASE_BACKOFF_SEC, BATCH_LIMIT, MAX_BACKOFF_SEC, ScrobbleWorker
+from pyscrob.scrobbler import (
+    BASE_BACKOFF_SEC,
+    BATCH_LIMIT,
+    MAX_BACKOFF_SEC,
+    FailureKind,
+    ScrobbleWorker,
+    classify_scrobble_error,
+)
 from pyscrob.storage import Storage
 
 
@@ -88,6 +97,43 @@ class TestScrobbleWorker(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             await worker.flush_once()
 
+    async def test_transient_ws_error_retries_with_backoff(self) -> None:
+        # pylast parses XML error codes as strings ("16" = Temporarily Unavailable)
+        client = FakeLastFmClient(exc=pylast.WSError(None, "16", "Temporarily unavailable"))
+        worker = ScrobbleWorker(self.db, client)
+
+        ok = await worker.flush_once()
+        self.assertFalse(ok)
+        self.assertFalse(worker.auth_failed)
+        self.assertEqual(worker.backoff_sec, BASE_BACKOFF_SEC)
+        self.assertTrue(self.db.has_pending_scrobbles())
+        self.assertEqual(self.db.get_pending_scrobbles()[0].attempts, 1)
+
+    async def test_auth_ws_error_preserves_queue_and_stops_worker(self) -> None:
+        # Code "9" = Invalid session key
+        client = FakeLastFmClient(exc=pylast.WSError(None, "9", "Invalid session key"))
+        worker = ScrobbleWorker(self.db, client)
+
+        await asyncio.wait_for(worker.run(), timeout=1.0)
+
+        self.assertTrue(worker.auth_failed)
+        # Tracks must remain pending so user history is not lost before re-auth
+        pending = self.db.get_pending_scrobbles()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].attempts, 1)
+
+    async def test_permanent_ws_error_marks_rows_failed_without_blocking_queue(self) -> None:
+        # Code "6" = Invalid parameters
+        client = FakeLastFmClient(exc=pylast.WSError(None, "6", "Invalid parameters"))
+        worker = ScrobbleWorker(self.db, client)
+
+        ok = await worker.flush_once()
+        self.assertTrue(ok)
+        self.assertFalse(worker.auth_failed)
+        self.assertEqual(worker.backoff_sec, 0.0)
+        self.assertFalse(self.db.has_pending_scrobbles())
+        self.assertEqual(self.db.get_pending_scrobbles(), [])
+
     async def test_batch_limit_drains_more_than_50_offline_tracks(self) -> None:
         # 1 track already queued in setUp; add 64 more -> 65 total
         for i in range(64):
@@ -137,6 +183,42 @@ class TestScrobbleWorker(unittest.IsolatedAsyncioTestCase):
         worker.stop()
         await asyncio.wait_for(task, timeout=1.0)
         self.assertTrue(task.done())
+
+
+class TestClassifyScrobbleError(unittest.TestCase):
+    def test_error_classification(self) -> None:
+        self.assertEqual(
+            classify_scrobble_error(pylast.NetworkError(None, "offline")),
+            FailureKind.TRANSIENT,
+        )
+        self.assertEqual(
+            classify_scrobble_error(pylast.MalformedResponseError(None, "bad xml")),
+            FailureKind.TRANSIENT,
+        )
+        self.assertEqual(classify_scrobble_error(TimeoutError("timed out")), FailureKind.TRANSIENT)
+
+        for code in ("8", 11, "16", 29):
+            with self.subTest(transient_code=code):
+                self.assertEqual(
+                    classify_scrobble_error(pylast.WSError(None, code, "transient")),
+                    FailureKind.TRANSIENT,
+                )
+
+        for code in ("4", "9", 10, "13", 26):
+            with self.subTest(auth_code=code):
+                self.assertEqual(
+                    classify_scrobble_error(pylast.WSError(None, code, "auth")),
+                    FailureKind.AUTH,
+                )
+
+        for code in ("3", "5", 6, "not-a-number"):
+            with self.subTest(permanent_code=code):
+                self.assertEqual(
+                    classify_scrobble_error(pylast.WSError(None, code, "permanent")),
+                    FailureKind.PERMANENT,
+                )
+
+        self.assertIsNone(classify_scrobble_error(TypeError("bug")))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,15 @@
 import io
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pylast
 
 from pyscrob import cli
-from pyscrob.models import PlaybackStatus, PlayerSnapshot, Track
+from pyscrob.models import PlaybackStatus, PlayerSnapshot, SettingKey, Track
 from pyscrob.storage import Storage
 
 
@@ -62,6 +66,95 @@ class TestCli(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
         self.assertIn("required", stderr.getvalue())
+
+    def test_auth_cmd_success_persists_credentials_and_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "pyscrob.db"
+            fake_flow = MagicMock()
+            fake_flow.auth_url = "https://www.last.fm/api/auth/?token=abc"
+            fake_flow.fetch_session_key.return_value = "perm-session-key"
+
+            stdout = io.StringIO()
+            args = cli.build_parser().parse_args(["auth"])
+            env = {"PYSCROB_API_KEY": "my-key", "PYSCROB_API_SECRET": "my-secret"}
+            with (
+                patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
+                patch("pyscrob.scrobbler.WebAuthFlow", return_value=fake_flow) as mock_flow_cls,
+                patch("pyscrob.cli.webbrowser.open") as mock_open,
+                patch("builtins.input", return_value=""),
+                patch.dict(os.environ, env, clear=True),
+                redirect_stdout(stdout),
+            ):
+                exit_code = cli.auth_cmd(args)
+
+            self.assertEqual(exit_code, 0)
+            mock_flow_cls.assert_called_once_with("my-key", "my-secret")
+            mock_open.assert_called_once_with(fake_flow.auth_url)
+            self.assertIn("Authenticated!", stdout.getvalue())
+
+            with Storage(db_path) as check_db:
+                self.assertEqual(check_db.get_kv(SettingKey.LASTFM_API_KEY), "my-key")
+                self.assertEqual(check_db.get_kv(SettingKey.LASTFM_API_SECRET), "my-secret")
+                self.assertEqual(check_db.get_kv(SettingKey.LASTFM_SESSION_KEY), "perm-session-key")
+
+    def test_auth_cmd_handles_rejected_authorization_invalid_key_and_network_error(self) -> None:
+        cases = [
+            (
+                "rejected_token",
+                None,
+                pylast.WSError(None, "14", "This token has not been authorized"),
+                "not approved or expired",
+            ),
+            (
+                "invalid_api_key",
+                pylast.WSError(None, "10", "Invalid API key"),
+                None,
+                "rejected your API credentials",
+            ),
+            (
+                "network_error",
+                None,
+                pylast.NetworkError(None, "connection refused"),
+                "network error",
+            ),
+        ]
+
+        for label, init_exc, fetch_exc, expected_msg in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "pyscrob.db"
+                fake_flow = MagicMock()
+                fake_flow.auth_url = "https://www.last.fm/api/auth/?token=xyz"
+                if fetch_exc is not None:
+                    fake_flow.fetch_session_key.side_effect = fetch_exc
+
+                flow_kwargs = (
+                    {"side_effect": init_exc}
+                    if init_exc is not None
+                    else {"return_value": fake_flow}
+                )
+
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                args = cli.build_parser().parse_args(["auth"])
+                env = {"PYSCROB_API_KEY": "bad-key", "PYSCROB_API_SECRET": "bad-secret"}
+                with (
+                    patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
+                    patch("pyscrob.scrobbler.WebAuthFlow", **flow_kwargs),
+                    patch("pyscrob.cli.webbrowser.open"),
+                    patch("builtins.input", return_value=""),
+                    patch.dict(os.environ, env, clear=True),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    exit_code = cli.auth_cmd(args)
+
+                self.assertEqual(exit_code, 1)
+                self.assertIn(expected_msg, stderr.getvalue())
+                # Nothing should be persisted when auth fails
+                with Storage(db_path) as check_db:
+                    self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_API_KEY))
+                    self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_API_SECRET))
+                    self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_SESSION_KEY))
 
     def test_main_handles_keyboard_interrupt_cleanly(self) -> None:
         stdout = io.StringIO()
