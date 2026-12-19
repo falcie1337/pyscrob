@@ -13,7 +13,11 @@ class TestPaths(unittest.TestCase):
             "XDG_DATA_HOME": "/tmp/xdg_data",
             "XDG_RUNTIME_DIR": "/run/user/1000",
         }
-        with patch("pyscrob.paths.sys.platform", "linux"), patch.dict(os.environ, env, clear=True):
+        with (
+            patch("pyscrob.paths.sys.platform", "linux"),
+            patch.dict(os.environ, env, clear=True),
+            patch("pyscrob.paths.Path.home", side_effect=RuntimeError("should not be called")),
+        ):
             self.assertEqual(paths.config_dir(), Path("/tmp/xdg_cfg/pyscrob"))
             self.assertEqual(paths.data_dir(), Path("/tmp/xdg_data/pyscrob"))
             self.assertEqual(paths.runtime_dir(), Path("/run/user/1000/pyscrob"))
@@ -36,7 +40,11 @@ class TestPaths(unittest.TestCase):
             "LOCALAPPDATA": "/fake/AppData/Local",
             "XDG_RUNTIME_DIR": "/should/be/ignored",
         }
-        with patch("pyscrob.paths.sys.platform", "win32"), patch.dict(os.environ, env, clear=True):
+        with (
+            patch("pyscrob.paths.sys.platform", "win32"),
+            patch.dict(os.environ, env, clear=True),
+            patch("pyscrob.paths.Path.home", side_effect=RuntimeError("should not be called")),
+        ):
             self.assertEqual(paths.config_dir(), Path("/fake/AppData/Roaming/pyscrob"))
             self.assertEqual(paths.data_dir(), Path("/fake/AppData/Local/pyscrob"))
             self.assertEqual(paths.runtime_dir(), Path("/fake/AppData/Local/pyscrob"))

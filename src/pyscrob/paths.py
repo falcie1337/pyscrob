@@ -7,8 +7,10 @@ from pathlib import Path
 APP_NAME = "pyscrob"
 
 
-def _env_or_default(env_var: str, fallback: Path) -> Path:
-    return Path(os.environ.get(env_var) or fallback) / APP_NAME
+def _env_or_home(env_var: str, *fallback_parts: str) -> Path:
+    if value := os.environ.get(env_var):
+        return Path(value) / APP_NAME
+    return Path.home().joinpath(*fallback_parts, APP_NAME)
 
 
 def _macos_app_support_dir() -> Path:
@@ -18,19 +20,19 @@ def _macos_app_support_dir() -> Path:
 def config_dir() -> Path:
     """User-authored config directory (config.py)."""
     if sys.platform == "win32":
-        return _env_or_default("APPDATA", Path.home() / "AppData" / "Roaming")
+        return _env_or_home("APPDATA", "AppData", "Roaming")
     if sys.platform == "darwin":
         return _macos_app_support_dir()
-    return _env_or_default("XDG_CONFIG_HOME", Path.home() / ".config")
+    return _env_or_home("XDG_CONFIG_HOME", ".config")
 
 
 def data_dir() -> Path:
     """App-managed persistent data directory (pyscrob.db)."""
     if sys.platform == "win32":
-        return _env_or_default("LOCALAPPDATA", Path.home() / "AppData" / "Local")
+        return _env_or_home("LOCALAPPDATA", "AppData", "Local")
     if sys.platform == "darwin":
         return _macos_app_support_dir()
-    return _env_or_default("XDG_DATA_HOME", Path.home() / ".local" / "share")
+    return _env_or_home("XDG_DATA_HOME", ".local", "share")
 
 
 def runtime_dir() -> Path:
