@@ -102,6 +102,8 @@ def _record_to_payload(record: ScrobbleRecord) -> dict[str, Any]:
     }
     if record.track.album:
         item["album"] = record.track.album
+    if record.track.album_artist:
+        item["album_artist"] = record.track.album_artist
     if record.track.duration_sec > 0:
         item["duration"] = int(record.track.duration_sec)
     return item
@@ -116,6 +118,7 @@ class LastFmClient:
             api_secret=api_secret,
             session_key=session_key,
         )
+        self._username: str | None = None
 
     async def update_now_playing(self, track: Track) -> None:
         await asyncio.to_thread(
@@ -123,6 +126,7 @@ class LastFmClient:
             artist=track.artist,
             title=track.title,
             album=track.album or None,
+            album_artist=track.album_artist or None,
             duration=int(track.duration_sec) if track.duration_sec > 0 else None,
         )
 
@@ -130,11 +134,37 @@ class LastFmClient:
         payload = [_record_to_payload(rec) for rec in records]
         await asyncio.to_thread(self._network.scrobble_many, payload)
 
+    async def is_track_loved(self, track: Track) -> bool:
+        def _check_loved() -> bool:
+            if not self._username:
+                self._username = self._network.get_authenticated_user().get_name()
+            try:
+                loved = pylast.Track(
+                    track.artist,
+                    track.title,
+                    self._network,
+                    username=self._username,
+                ).get_userloved()
+            except pylast.WSError as exc:
+                # Last.fm returns code 6 ("Track not found") for tracks not yet indexed
+                if ws_error_code(exc) == pylast.STATUS_INVALID_PARAMS:
+                    return False
+                raise
+            return bool(loved)
+
+        return await asyncio.to_thread(_check_loved)
+
     async def love_track(self, track: Track) -> None:
         def _love() -> None:
             self._network.get_track(track.artist, track.title).love()
 
         await asyncio.to_thread(_love)
+
+    async def unlove_track(self, track: Track) -> None:
+        def _unlove() -> None:
+            self._network.get_track(track.artist, track.title).unlove()
+
+        await asyncio.to_thread(_unlove)
 
 
 class WebAuthFlow:

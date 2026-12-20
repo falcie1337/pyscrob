@@ -238,6 +238,35 @@ class TestScrobbleTracker(unittest.TestCase):
         self.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.STOPPED, None))
         self.assertIsNone(self.tracker.get_active_session())
 
+    def test_edit_current_artist_fills_album_artist_unless_explicitly_set(self) -> None:
+        ost = Track(
+            artist="Crush 40, SEGA",
+            title="Open Your Heart",
+            album="Sonic Adventure OST",
+            album_artist="SEGA SOUND TEAM",
+            duration_sec=313.0,
+        )
+        self.tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, ost))
+
+        # Editing artist alone fills album_artist with the new artist
+        session = self.tracker.edit_current(artist="Crush 40")
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertEqual(session.track.artist, "Crush 40")
+        self.assertEqual(session.track.album_artist, "Crush 40")
+
+        # Editing both sets them independently
+        session = self.tracker.edit_current(artist="Jun Senoue", album_artist="SEGA SOUND TEAM")
+        assert session is not None
+        self.assertEqual(session.track.artist, "Jun Senoue")
+        self.assertEqual(session.track.album_artist, "SEGA SOUND TEAM")
+
+        # Editing album_artist alone keeps track artist intact
+        session = self.tracker.edit_current(album_artist="Various Artists")
+        assert session is not None
+        self.assertEqual(session.track.artist, "Jun Senoue")
+        self.assertEqual(session.track.album_artist, "Various Artists")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,7 @@ def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
         artist=_parse_artist(_get_unwrapped(raw_metadata, "xesam:artist")),
         title=str(_get_unwrapped(raw_metadata, "xesam:title") or "").strip(),
         album=str(_get_unwrapped(raw_metadata, "xesam:album") or "").strip(),
+        album_artist=_parse_artist(_get_unwrapped(raw_metadata, "xesam:albumArtist")),
         duration_sec=_usec_to_sec(_get_unwrapped(raw_metadata, "mpris:length")),
         source_track_id=str(_get_unwrapped(raw_metadata, "mpris:trackid") or ""),
     )

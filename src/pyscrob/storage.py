@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS scrobbles (
     artist       TEXT    NOT NULL,
     title        TEXT    NOT NULL,
     album        TEXT    NOT NULL DEFAULT '',
+    album_artist TEXT    NOT NULL DEFAULT '',
     duration_sec REAL    NOT NULL DEFAULT 0.0,
     timestamp    INTEGER NOT NULL,
     player_name  TEXT    NOT NULL DEFAULT '',
@@ -37,13 +38,14 @@ CREATE INDEX IF NOT EXISTS idx_scrobbles_status_ts
     ON scrobbles (status, timestamp);
 
 CREATE TABLE IF NOT EXISTS edit_rules (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    raw_artist   TEXT    NOT NULL,
-    raw_title    TEXT    NOT NULL,
-    new_artist   TEXT,
-    new_title    TEXT,
-    new_album    TEXT,
-    created_at   INTEGER NOT NULL,
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw_artist       TEXT    NOT NULL,
+    raw_title        TEXT    NOT NULL,
+    new_artist       TEXT,
+    new_title        TEXT,
+    new_album        TEXT,
+    new_album_artist TEXT,
+    created_at       INTEGER NOT NULL,
     UNIQUE (raw_artist, raw_title)
 );
 
@@ -74,6 +76,22 @@ class Storage:
         if not is_memory:
             self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.executescript(SCHEMA)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently add newer columns when opening an existing pyscrob.db."""
+        migrations = (
+            ("scrobbles", "album_artist", "TEXT NOT NULL DEFAULT ''"),
+            ("edit_rules", "new_album_artist", "TEXT"),
+        )
+        with self._conn:
+            for table, column, definition in migrations:
+                existing = {
+                    row["name"]
+                    for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def close(self) -> None:
         self._conn.close()
@@ -91,13 +109,16 @@ class Storage:
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO scrobbles (artist, title, album, duration_sec, timestamp, player_name, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO scrobbles (
+                    artist, title, album, album_artist, duration_sec, timestamp, player_name, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.track.artist,
                     record.track.title,
                     record.track.album,
+                    record.track.album_artist,
                     record.track.duration_sec,
                     record.timestamp,
                     record.player_name,
@@ -121,7 +142,7 @@ class Storage:
         """Fetch up to `limit` oldest pending scrobbles (Last.fm batch max is 50)."""
         rows = self._conn.execute(
             """
-            SELECT id, artist, title, album, duration_sec, timestamp, player_name, attempts
+            SELECT id, artist, title, album, album_artist, duration_sec, timestamp, player_name, attempts
             FROM scrobbles
             WHERE status = ?
             ORDER BY timestamp ASC
@@ -137,6 +158,7 @@ class Storage:
                     artist=row["artist"],
                     title=row["title"],
                     album=row["album"],
+                    album_artist=row["album_artist"],
                     duration_sec=row["duration_sec"],
                 ),
                 timestamp=row["timestamp"],
@@ -194,18 +216,22 @@ class Storage:
         new_artist: str | None = None,
         new_title: str | None = None,
         new_album: str | None = None,
+        new_album_artist: str | None = None,
     ) -> None:
         """Insert or update a saved metadata rewrite rule for a specific raw track."""
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO edit_rules (raw_artist, raw_title, new_artist, new_title, new_album, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO edit_rules (
+                    raw_artist, raw_title, new_artist, new_title, new_album, new_album_artist, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(raw_artist, raw_title) DO UPDATE SET
-                    new_artist = excluded.new_artist,
-                    new_title  = excluded.new_title,
-                    new_album  = excluded.new_album,
-                    created_at = excluded.created_at
+                    new_artist       = excluded.new_artist,
+                    new_title        = excluded.new_title,
+                    new_album        = excluded.new_album,
+                    new_album_artist = excluded.new_album_artist,
+                    created_at       = excluded.created_at
                 """,
                 (
                     raw_artist.casefold(),
@@ -213,6 +239,7 @@ class Storage:
                     new_artist,
                     new_title,
                     new_album,
+                    new_album_artist,
                     int(time.time()),
                 ),
             )
@@ -221,7 +248,7 @@ class Storage:
         """Look up a saved manual edit for the given raw artist + title."""
         row = self._conn.execute(
             """
-            SELECT new_artist, new_title, new_album
+            SELECT new_artist, new_title, new_album, new_album_artist
             FROM edit_rules
             WHERE raw_artist = ? AND raw_title = ?
             """,
@@ -233,6 +260,7 @@ class Storage:
             artist=row["new_artist"],
             title=row["new_title"],
             album=row["new_album"],
+            album_artist=row["new_album_artist"],
         )
 
     # --- Local Stats (`pyscrob stats`) ---

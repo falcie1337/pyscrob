@@ -6,13 +6,23 @@ import logging
 import os
 import signal
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from pyscrob.backends import create_backend
 from pyscrob.backends.base import MediaBackend
-from pyscrob.models import EditRule, PlayerSnapshot, ScrobbleRecord, SettingKey, Track
+from pyscrob.ipc import IpcCommandError, IpcServer
+from pyscrob.models import (
+    EditRule,
+    PlaybackStatus,
+    PlayerSnapshot,
+    ScrobbleRecord,
+    ScrobbleStats,
+    SettingKey,
+    Track,
+    apply_track_edit,
+)
 from pyscrob.scrobbler import (
     HANDLED_SCROBBLE_ERRORS,
     FailureKind,
@@ -23,7 +33,7 @@ from pyscrob.scrobbler import (
     classify_scrobble_error,
 )
 from pyscrob.storage import Storage
-from pyscrob.tracker import ScrobbleTracker, TrackerResult
+from pyscrob.tracker import ScrobbleTracker, TrackerResult, scrobble_threshold
 
 log = logging.getLogger(__name__)
 
@@ -36,9 +46,15 @@ class DaemonConfigError(RuntimeError):
 
 
 class DaemonClient(ScrobbleClient, Protocol):
-    """Submission + Now Playing interface required by ScrobbleDaemon."""
+    """Submission, Now Playing, and Love/Unlove interface required by ScrobbleDaemon."""
 
     async def update_now_playing(self, track: Track) -> None: ...
+
+    async def is_track_loved(self, track: Track) -> bool: ...
+
+    async def love_track(self, track: Track) -> None: ...
+
+    async def unlove_track(self, track: Track) -> None: ...
 
 
 class DaemonStore(ScrobbleStore, Protocol):
@@ -47,6 +63,18 @@ class DaemonStore(ScrobbleStore, Protocol):
     def enqueue_scrobble(self, record: ScrobbleRecord) -> int: ...
 
     def find_edit_rule(self, raw_artist: str, raw_title: str) -> EditRule | None: ...
+
+    def save_edit_rule(
+        self,
+        raw_artist: str,
+        raw_title: str,
+        new_artist: str | None = None,
+        new_title: str | None = None,
+        new_album: str | None = None,
+        new_album_artist: str | None = None,
+    ) -> None: ...
+
+    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> ScrobbleStats: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +109,12 @@ def apply_saved_edit_rules(store: DaemonStore, track: Track) -> Track:
     rule = store.find_edit_rule(track.artist, track.title)
     if rule is None:
         return track
-    return replace(
+    return apply_track_edit(
         track,
-        artist=rule["artist"] if rule["artist"] is not None else track.artist,
-        title=rule["title"] if rule["title"] is not None else track.title,
-        album=rule["album"] if rule["album"] is not None else track.album,
+        artist=rule["artist"],
+        title=rule["title"],
+        album=rule["album"],
+        album_artist=rule["album_artist"],
     )
 
 
@@ -129,12 +158,155 @@ class ScrobbleDaemon:
         self._stop_event.set()
         self._worker.stop()
 
+    async def handle_command(self, cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch an IPC command from a CLI client against the live daemon state."""
+        if cmd == "status":
+            return self._cmd_status()
+        if cmd == "skip":
+            return self._cmd_skip()
+        if cmd == "edit":
+            return self._cmd_edit(args)
+        if cmd == "love":
+            return await self._cmd_love()
+        if cmd == "stop":
+            self.request_stop()
+            return {"stopping": True}
+        raise IpcCommandError(f"Unknown daemon command: {cmd}")
+
+    def _cmd_status(self) -> dict[str, Any]:
+        session = self._tracker.get_active_session()
+        active: dict[str, Any] | None = None
+        if session is not None:
+            active = {
+                "player_name": session.player_name,
+                "status": session.status.value,
+                "artist": session.track.artist,
+                "title": session.track.title,
+                "album": session.track.album,
+                "album_artist": session.track.album_artist,
+                "duration_sec": session.track.duration_sec,
+                "elapsed_sec": round(self._tracker.current_elapsed(session), 1),
+                "threshold_sec": scrobble_threshold(session.track.duration_sec),
+                "scrobbled": session.scrobbled,
+                "skipped": session.skipped,
+                "loved": session.loved,
+            }
+
+        stats = self._store.get_stats(top_limit=0, recent_limit=0)
+        return {
+            "active": active,
+            "stats": {
+                "total_sent": stats["total_sent"],
+                "pending": stats["pending"],
+            },
+            "auth_failed": self._worker.auth_failed,
+        }
+
+    def _cmd_skip(self) -> dict[str, Any]:
+        session = self._tracker.skip_current()
+        if session is None:
+            raise IpcCommandError("No active track to skip.")
+        return {
+            "player_name": session.player_name,
+            "artist": session.track.artist,
+            "title": session.track.title,
+        }
+
+    def _cmd_edit(self, args: dict[str, Any]) -> dict[str, Any]:
+        artist = args.get("artist")
+        title = args.get("title")
+        album = args.get("album")
+        album_artist = args.get("album_artist")
+        save = bool(args.get("save", False))
+
+        if artist is None and title is None and album is None and album_artist is None:
+            raise IpcCommandError(
+                "Specify at least one of --artist, --title, --album, or --album-artist."
+            )
+
+        session = self._tracker.edit_current(
+            artist=artist,
+            title=title,
+            album=album,
+            album_artist=album_artist,
+        )
+        if session is None:
+            raise IpcCommandError("No active track to edit.")
+
+        if save:
+            self._store.save_edit_rule(
+                session.raw_track.artist,
+                session.raw_track.title,
+                new_artist=artist,
+                new_title=title,
+                new_album=album,
+                new_album_artist=album_artist,
+            )
+
+        if session.status == PlaybackStatus.PLAYING and not session.skipped:
+            self._dispatch_now_playing(session.track)
+
+        return {
+            "player_name": session.player_name,
+            "artist": session.track.artist,
+            "title": session.track.title,
+            "album": session.track.album,
+            "album_artist": session.track.album_artist,
+            "saved": save,
+        }
+
+    async def _cmd_love(self) -> dict[str, Any]:
+        session = self._tracker.get_active_session()
+        if session is None:
+            raise IpcCommandError("No active track to love.")
+        try:
+            currently_loved = await asyncio.wait_for(
+                self._client.is_track_loved(session.track),
+                timeout=self._config.now_playing_timeout_sec,
+            )
+            if currently_loved:
+                await asyncio.wait_for(
+                    self._client.unlove_track(session.track),
+                    timeout=self._config.now_playing_timeout_sec,
+                )
+                session.loved = False
+                log.info("Unloved track on Last.fm: %s - %s", session.track.artist, session.track.title)
+            else:
+                await asyncio.wait_for(
+                    self._client.love_track(session.track),
+                    timeout=self._config.now_playing_timeout_sec,
+                )
+                session.loved = True
+                log.info("Loved track on Last.fm: %s - %s", session.track.artist, session.track.title)
+        except HANDLED_SCROBBLE_ERRORS as exc:
+            raise IpcCommandError(f"Failed to update loved status on Last.fm: {exc}") from exc
+
+        return {
+            "artist": session.track.artist,
+            "title": session.track.title,
+            "loved": session.loved,
+        }
+
     def _enqueue_scrobbles(self, records: list[ScrobbleRecord]) -> None:
         if not records:
             return
         for record in records:
             self._store.enqueue_scrobble(record)
         self._worker.notify()
+
+    async def _refresh_loved_state(self, track: Track) -> None:
+        try:
+            loved = await asyncio.wait_for(
+                self._client.is_track_loved(track),
+                timeout=self._config.now_playing_timeout_sec,
+            )
+        except HANDLED_SCROBBLE_ERRORS as exc:
+            log.debug("Could not check loved status (%s - %s): %s", track.artist, track.title, exc)
+            return
+
+        session = self._tracker.get_active_session()
+        if session is not None and session.track == track:
+            session.loved = loved
 
     async def _send_now_playing(self, track: Track) -> None:
         try:
@@ -151,8 +323,11 @@ class ScrobbleDaemon:
                     "run 'pyscrob auth' to re-authenticate.",
                     exc,
                 )
-            else:
-                log.warning("Failed to update Now Playing (%s - %s): %s", track.artist, track.title, exc)
+                return
+            log.warning("Failed to update Now Playing (%s - %s): %s", track.artist, track.title, exc)
+            return
+
+        await self._refresh_loved_state(track)
 
     def _on_now_playing_done(self, task: asyncio.Task[None]) -> None:
         if task.cancelled():
@@ -189,10 +364,14 @@ class ScrobbleDaemon:
                 )
             self._enqueue_scrobbles(self._tracker.check_scrobbles())
 
-    async def run(self) -> None:
+    async def run(self, *, ipc_server: IpcServer | None = None) -> None:
         """Run the full scrobbling pipeline until stopped or a fatal error occurs."""
         log.info("Starting pyscrob daemon...")
-        async with self._backend:
+        async with contextlib.AsyncExitStack() as stack:
+            if ipc_server is not None:
+                await stack.enter_async_context(ipc_server)
+            await stack.enter_async_context(self._backend)
+
             stop_waiter = asyncio.create_task(self._stop_event.wait(), name="daemon-stop-waiter")
             snapshot_task = asyncio.create_task(self._snapshot_loop(), name="daemon-snapshot-loop")
             threshold_task = asyncio.create_task(self._threshold_loop(), name="daemon-threshold-loop")
@@ -254,6 +433,7 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop, callback: Callable
 async def run_daemon(
     config: DaemonConfig | None = None,
     db_path: Path | str | None = None,
+    runtime_path: Path | None = None,
 ) -> None:
     """Initialize all production components and run the background scrobbling daemon."""
     cfg = config or DaemonConfig()
@@ -273,5 +453,6 @@ async def run_daemon(
             client=client,
             config=cfg,
         )
+        ipc_server = IpcServer(daemon.handle_command, runtime_path=runtime_path)
         _install_signal_handlers(asyncio.get_running_loop(), daemon.request_stop)
-        await daemon.run()
+        await daemon.run(ipc_server=ipc_server)

@@ -8,7 +8,9 @@ import os
 import sys
 import webbrowser
 from collections.abc import Sequence
+from typing import Any
 
+from pyscrob.ipc import IpcError, send_ipc_command
 from pyscrob.models import PlayerSnapshot, SettingKey
 
 
@@ -91,8 +93,119 @@ def configure_logging(verbose: bool) -> None:
     )
 
 
+def _format_duration(seconds: float) -> str:
+    mins, secs = divmod(max(0, int(seconds)), 60)
+    return f"{mins}:{secs:02d}"
+
+
+def _run_ipc(cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    try:
+        return asyncio.run(send_ipc_command(cmd, args))
+    except IpcError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return None
+
+
+def _format_status(data: dict[str, Any]) -> str:
+    lines: list[str] = []
+    active = data.get("active")
+    if isinstance(active, dict):
+        lines.append(
+            f"[{active['player_name']}] {active['status']} | "
+            f"{active['artist']} - {active['title']}"
+        )
+        elapsed = _format_duration(float(active.get("elapsed_sec", 0.0)))
+        threshold = active.get("threshold_sec")
+        if threshold is not None:
+            progress = f"{elapsed} / {_format_duration(float(threshold))} threshold"
+        else:
+            progress = f"{elapsed} (too short to scrobble)"
+        flags: list[str] = []
+        if active.get("scrobbled"):
+            flags.append("scrobbled")
+        if active.get("skipped"):
+            flags.append("skipped")
+        suffix = f" [{', '.join(flags)}]" if flags else ""
+        loved = active.get("loved")
+        loved_part = "" if loved is None else f" | Loved: {'yes' if loved else 'no'}"
+        lines.append(f"Progress: {progress}{suffix}{loved_part}")
+    else:
+        lines.append("Status: idle (no active player)")
+
+    stats = data.get("stats", {})
+    lines.append(
+        f"Queue: {stats.get('pending', 0)} pending | {stats.get('total_sent', 0)} sent"
+    )
+    if data.get("auth_failed"):
+        lines.append("Warning: Last.fm auth failed — run 'pyscrob auth' to re-authenticate.")
+    return "\n".join(lines)
+
+
 def status_cmd(args: argparse.Namespace) -> int:
-    print("Status: nothing playing yet")
+    data = _run_ipc("status")
+    if data is None:
+        return 1
+    print(_format_status(data))
+    return 0
+
+
+def skip_cmd(args: argparse.Namespace) -> int:
+    data = _run_ipc("skip")
+    if data is None:
+        return 1
+    print(f"Skipped scrobble: {data['artist']} - {data['title']}")
+    return 0
+
+
+def edit_cmd(args: argparse.Namespace) -> int:
+    if (
+        args.artist is None
+        and args.title is None
+        and args.album is None
+        and args.album_artist is None
+    ):
+        print(
+            "Error: specify at least one of --artist, --title, --album, or --album-artist.",
+            file=sys.stderr,
+        )
+        return 1
+    data = _run_ipc(
+        "edit",
+        {
+            "artist": args.artist,
+            "title": args.title,
+            "album": args.album,
+            "album_artist": args.album_artist,
+            "save": args.save,
+        },
+    )
+    if data is None:
+        return 1
+    saved_note = " (saved rule)" if data.get("saved") else ""
+    album_artist = data.get("album_artist")
+    aa_note = (
+        f" [album artist: {album_artist}]"
+        if album_artist and album_artist != data.get("artist")
+        else ""
+    )
+    print(f"Updated track: {data['artist']} - {data['title']}{aa_note}{saved_note}")
+    return 0
+
+
+def love_cmd(args: argparse.Namespace) -> int:
+    data = _run_ipc("love")
+    if data is None:
+        return 1
+    action = "Loved" if data.get("loved", True) else "Unloved"
+    print(f"{action} on Last.fm: {data['artist']} - {data['title']}")
+    return 0
+
+
+def stop_cmd(args: argparse.Namespace) -> int:
+    data = _run_ipc("stop")
+    if data is None:
+        return 1
+    print("Stopping pyscrob daemon.")
     return 0
 
 
@@ -101,7 +214,7 @@ def daemon_cmd(args: argparse.Namespace) -> int:
 
     try:
         asyncio.run(run_daemon())
-    except (DaemonConfigError, NotImplementedError) as exc:
+    except (DaemonConfigError, IpcError, NotImplementedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -109,11 +222,10 @@ def daemon_cmd(args: argparse.Namespace) -> int:
 
 def _format_snapshot(snap: PlayerSnapshot) -> str:
     if snap.track:
-        mins, secs = divmod(int(snap.track.duration_sec), 60)
         return (
             f"[{snap.player_name}] {snap.status.value:7} | "
             f"{snap.track.artist} - {snap.track.title} "
-            f"({mins}:{secs:02d})"
+            f"({_format_duration(snap.track.duration_sec)})"
         )
     return f"[{snap.player_name}] {snap.status.value:7} | (no track)"
 
@@ -156,6 +268,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = subparsers.add_parser("status", help="show current playback and daemon status")
     status.set_defaults(func=status_cmd)
+
+    skip = subparsers.add_parser("skip", help="skip scrobbling the currently playing track")
+    skip.set_defaults(func=skip_cmd)
+
+    edit = subparsers.add_parser("edit", help="edit metadata for the currently playing track")
+    edit.add_argument("-a", "--artist", help="override track artist")
+    edit.add_argument("-t", "--title", help="override track title")
+    edit.add_argument("-A", "--album", help="override track album")
+    edit.add_argument(
+        "-B",
+        "--album-artist",
+        help="override album artist (defaults to --artist when changing track artist)",
+    )
+    edit.add_argument(
+        "-s",
+        "--save",
+        action="store_true",
+        help="persist this override as a rewrite rule for future plays",
+    )
+    edit.set_defaults(func=edit_cmd)
+
+    love = subparsers.add_parser(
+        "love",
+        help="love or unlove the currently playing track on Last.fm",
+    )
+    love.set_defaults(func=love_cmd)
+
+    stop = subparsers.add_parser("stop", help="stop the running background daemon")
+    stop.set_defaults(func=stop_cmd)
 
     watch = subparsers.add_parser("watch", help="debug: print live media player events to stdout")
     watch.set_defaults(func=watch_cmd)

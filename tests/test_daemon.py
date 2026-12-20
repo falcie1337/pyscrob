@@ -1,7 +1,9 @@
 import asyncio
 import os
+import tempfile
 import unittest
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Self
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from pyscrob.daemon import (
     apply_saved_edit_rules,
     load_lastfm_credentials,
 )
+from pyscrob.ipc import IpcCommandError, IpcServer, send_ipc_command
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, ScrobbleRecord, SettingKey, Track
 from pyscrob.storage import Storage
 from pyscrob.tracker import ScrobbleTracker
@@ -59,11 +62,14 @@ class FakeDaemonClient:
         *,
         now_playing_exc: Exception | None = None,
         scrobble_exc: Exception | None = None,
+        love_exc: Exception | None = None,
     ) -> None:
         self.now_playing_exc = now_playing_exc
         self.scrobble_exc = scrobble_exc
+        self.love_exc = love_exc
         self.now_playing: list[Track] = []
         self.scrobbled: list[ScrobbleRecord] = []
+        self.loved: set[tuple[str, str]] = set()
         self.now_playing_called = asyncio.Event()
         self.batch_attempted = asyncio.Event()
         self.batch_sent = asyncio.Event()
@@ -80,6 +86,21 @@ class FakeDaemonClient:
             raise self.scrobble_exc
         self.scrobbled.extend(records)
         self.batch_sent.set()
+
+    async def is_track_loved(self, track: Track) -> bool:
+        if self.love_exc is not None:
+            raise self.love_exc
+        return (track.artist, track.title) in self.loved
+
+    async def love_track(self, track: Track) -> None:
+        if self.love_exc is not None:
+            raise self.love_exc
+        self.loved.add((track.artist, track.title))
+
+    async def unlove_track(self, track: Track) -> None:
+        if self.love_exc is not None:
+            raise self.love_exc
+        self.loved.discard((track.artist, track.title))
 
 
 class TestDaemonCredentials(unittest.TestCase):
@@ -298,6 +319,100 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
 
         daemon.request_stop()
         await asyncio.wait_for(run_task, timeout=1.0)
+
+    async def test_ipc_commands_status_edit_love_skip_and_stop(self) -> None:
+        client = FakeDaemonClient()
+        daemon = self._make_daemon(client)
+        song = Track(artist="Deftones", title="Change - Remastered", duration_sec=300.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp)
+            ipc_server = IpcServer(daemon.handle_command, runtime_path=runtime, transport="tcp")
+            run_task = asyncio.create_task(daemon.run(ipc_server=ipc_server))
+
+            for _ in range(50):
+                if ipc_server.endpoint_path is not None:
+                    break
+                await asyncio.sleep(0.01)
+
+            # 1. Idle status + errors when no active track exists
+            idle = await send_ipc_command("status", runtime_path=runtime, transport="tcp")
+            self.assertIsNone(idle["active"])
+            self.assertEqual(idle["stats"], {"total_sent": 0, "pending": 0})
+            with self.assertRaises(IpcCommandError):
+                await send_ipc_command("skip", runtime_path=runtime, transport="tcp")
+            with self.assertRaises(IpcCommandError):
+                await send_ipc_command("love", runtime_path=runtime, transport="tcp")
+            with self.assertRaises(IpcCommandError):
+                await send_ipc_command("unknown_cmd", runtime_path=runtime, transport="tcp")
+
+            # 2. Emit track, check status, edit with --save, and verify Now Playing + rule saved
+            self.backend.emit(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, song))
+            await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+            self.clock.advance(45.0)
+
+            active_status = await send_ipc_command("status", runtime_path=runtime, transport="tcp")
+            self.assertEqual(active_status["active"]["title"], "Change - Remastered")
+            self.assertEqual(active_status["active"]["elapsed_sec"], 45.0)
+            self.assertEqual(active_status["active"]["threshold_sec"], 150.0)
+
+            client.now_playing_called.clear()
+            edited = await send_ipc_command(
+                "edit",
+                {
+                    "artist": "Deftones",
+                    "title": "Change (In the House of Flies)",
+                    "album": "White Pony",
+                    "save": True,
+                },
+                runtime_path=runtime,
+                transport="tcp",
+            )
+            self.assertEqual(edited["title"], "Change (In the House of Flies)")
+            self.assertEqual(edited["album_artist"], "Deftones")
+            self.assertTrue(edited["saved"])
+            await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+            self.assertEqual(client.now_playing[-1].title, "Change (In the House of Flies)")
+            self.assertEqual(client.now_playing[-1].album_artist, "Deftones")
+            saved_rule = self.db.find_edit_rule("Deftones", "Change - Remastered")
+            self.assertIsNotNone(saved_rule)
+            assert saved_rule is not None
+            self.assertEqual(saved_rule["title"], "Change (In the House of Flies)")
+
+            # 3. Love toggles: unloved -> loved -> unloved, and status reflects loved state
+            loved = await send_ipc_command("love", runtime_path=runtime, transport="tcp")
+            self.assertEqual(loved["title"], "Change (In the House of Flies)")
+            self.assertTrue(loved["loved"])
+            self.assertIn(("Deftones", "Change (In the House of Flies)"), client.loved)
+
+            status_loved = await send_ipc_command("status", runtime_path=runtime, transport="tcp")
+            self.assertIs(status_loved["active"]["loved"], True)
+
+            unloved = await send_ipc_command("love", runtime_path=runtime, transport="tcp")
+            self.assertFalse(unloved["loved"])
+            self.assertEqual(client.loved, set())
+
+            status_unloved = await send_ipc_command("status", runtime_path=runtime, transport="tcp")
+            self.assertIs(status_unloved["active"]["loved"], False)
+
+            # 4. Love network failure surfaces cleanly without crashing daemon
+            client.love_exc = ConnectionError("offline")
+            with self.assertRaisesRegex(IpcCommandError, "Failed to update loved status"):
+                await send_ipc_command("love", runtime_path=runtime, transport="tcp")
+            client.love_exc = None
+
+            # 5. Skip suppresses scrobbling even after crossing threshold
+            skipped = await send_ipc_command("skip", runtime_path=runtime, transport="tcp")
+            self.assertEqual(skipped["title"], "Change (In the House of Flies)")
+            self.clock.advance(200.0)
+            await asyncio.sleep(0.03)
+            self.assertEqual(client.scrobbled, [])
+
+            # 6. Stop shuts daemon down cleanly
+            stopped = await send_ipc_command("stop", runtime_path=runtime, transport="tcp")
+            self.assertTrue(stopped["stopping"])
+            await asyncio.wait_for(run_task, timeout=1.0)
+            self.assertTrue(self.backend.stopped)
 
 
 if __name__ == "__main__":

@@ -3,9 +3,15 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
-from pyscrob.models import PlaybackStatus, PlayerSnapshot, ScrobbleRecord, Track
+from pyscrob.models import (
+    PlaybackStatus,
+    PlayerSnapshot,
+    ScrobbleRecord,
+    Track,
+    apply_track_edit,
+)
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +44,7 @@ class PlaySession:
     resumed_at: float | None = None  # Monotonic timestamp of last transition to Playing
     scrobbled: bool = False
     skipped: bool = False
+    loved: bool | None = None        # Cached Last.fm loved state (None = not yet checked)
     last_active_seq: int = 0         # Monotonic interaction order for multi-player selection
 
     def current_elapsed(self, now: float) -> float:
@@ -89,13 +96,16 @@ class PlaySession:
         artist: str | None = None,
         title: str | None = None,
         album: str | None = None,
+        album_artist: str | None = None,
     ) -> None:
-        self.track = replace(
+        self.track = apply_track_edit(
             self.track,
-            artist=artist if artist is not None else self.track.artist,
-            title=title if title is not None else self.track.title,
-            album=album if album is not None else self.track.album,
+            artist=artist,
+            title=title,
+            album=album,
+            album_artist=album_artist,
         )
+        self.loved = None
         log.info("Live-edited track to: %s - %s", self.track.artist, self.track.title)
 
 
@@ -150,6 +160,10 @@ class ScrobbleTracker:
             if (record := session.try_scrobble(now)) is not None
         ]
 
+    def current_elapsed(self, session: PlaySession) -> float:
+        """Return effective playback seconds elapsed for `session` using the tracker's clock."""
+        return session.current_elapsed(self._clock())
+
     def get_active_session(self) -> PlaySession | None:
         """Return the most recently active playing session, or most recently active paused one."""
         if not self._sessions:
@@ -171,12 +185,13 @@ class ScrobbleTracker:
         artist: str | None = None,
         title: str | None = None,
         album: str | None = None,
+        album_artist: str | None = None,
     ) -> PlaySession | None:
         """Live-edit metadata for the active track (triggered by `pyscrob edit`)."""
         session = self.get_active_session()
         if session is None:
             return None
-        session.apply_edit(artist=artist, title=title, album=album)
+        session.apply_edit(artist=artist, title=title, album=album, album_artist=album_artist)
         return session
 
     def _handle_stop(

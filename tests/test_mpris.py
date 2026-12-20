@@ -59,6 +59,7 @@ class TestMprisParsing(unittest.TestCase):
             "xesam:artist": Variant("as", [" Deftones ", "", "Chino Moreno"]),
             "xesam:title": Variant("s", " Digital Bath "),
             "xesam:album": Variant("s", " White Pony "),
+            "xesam:albumArtist": Variant("as", [" Deftones "]),
             "mpris:length": Variant("x", 255_000_000),
             "mpris:trackid": Variant("o", "/track/1"),
         }
@@ -69,6 +70,7 @@ class TestMprisParsing(unittest.TestCase):
                 artist="Deftones, Chino Moreno",
                 title="Digital Bath",
                 album="White Pony",
+                album_artist="Deftones",
                 duration_sec=255.0,
                 source_track_id="/track/1",
             ),

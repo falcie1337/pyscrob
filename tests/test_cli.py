@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pylast
 
 from pyscrob import cli
+from pyscrob.ipc import DaemonNotRunningError
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, SettingKey, Track
 from pyscrob.storage import Storage
 
@@ -43,6 +44,10 @@ class TestCli(unittest.TestCase):
             ("auth", cli.auth_cmd),
             ("daemon", cli.daemon_cmd),
             ("status", cli.status_cmd),
+            ("skip", cli.skip_cmd),
+            ("edit", cli.edit_cmd),
+            ("love", cli.love_cmd),
+            ("stop", cli.stop_cmd),
             ("watch", cli.watch_cmd),
         ):
             with self.subTest(command=cmd):
@@ -50,6 +55,145 @@ class TestCli(unittest.TestCase):
                 self.assertTrue(args.verbose)
                 self.assertEqual(args.command, cmd)
                 self.assertIs(args.func, expected_func)
+
+        edit_args = parser.parse_args(
+            ["edit", "--artist", "Deftones", "--title", "Change", "--album", "White Pony", "--save"]
+        )
+        self.assertEqual(edit_args.artist, "Deftones")
+        self.assertEqual(edit_args.title, "Change")
+        self.assertEqual(edit_args.album, "White Pony")
+        self.assertTrue(edit_args.save)
+
+        short_edit = parser.parse_args(
+            [
+                "edit",
+                "-a",
+                "Crush 40",
+                "-t",
+                "Open Your Heart",
+                "-A",
+                "SA OST",
+                "-B",
+                "SEGA SOUND TEAM",
+                "-s",
+            ]
+        )
+        self.assertEqual(short_edit.artist, "Crush 40")
+        self.assertEqual(short_edit.title, "Open Your Heart")
+        self.assertEqual(short_edit.album, "SA OST")
+        self.assertEqual(short_edit.album_artist, "SEGA SOUND TEAM")
+        self.assertTrue(short_edit.save)
+
+    def test_format_status_active_idle_and_auth_warning(self) -> None:
+        active_out = cli._format_status(
+            {
+                "active": {
+                    "player_name": "mpv",
+                    "status": "Playing",
+                    "artist": "Deftones",
+                    "title": "Digital Bath",
+                    "elapsed_sec": 75.0,
+                    "threshold_sec": 127.5,
+                    "scrobbled": False,
+                    "skipped": True,
+                    "loved": True,
+                },
+                "stats": {"total_sent": 10, "pending": 2},
+                "auth_failed": True,
+            }
+        )
+        self.assertIn("[mpv] Playing | Deftones - Digital Bath", active_out)
+        self.assertIn("1:15 / 2:07 threshold [skipped] | Loved: yes", active_out)
+        self.assertIn("2 pending | 10 sent", active_out)
+        self.assertIn("Last.fm auth failed", active_out)
+
+        not_loved_out = cli._format_status(
+            {
+                "active": {
+                    "player_name": "mpv",
+                    "status": "Playing",
+                    "artist": "Tool",
+                    "title": "Schism",
+                    "elapsed_sec": 10.0,
+                    "threshold_sec": 200.0,
+                    "scrobbled": False,
+                    "skipped": False,
+                    "loved": False,
+                },
+                "stats": {"total_sent": 0, "pending": 0},
+                "auth_failed": False,
+            }
+        )
+        self.assertIn("Loved: no", not_loved_out)
+
+        idle_out = cli._format_status(
+            {"active": None, "stats": {"total_sent": 3, "pending": 0}, "auth_failed": False}
+        )
+        self.assertIn("idle (no active player)", idle_out)
+        self.assertIn("0 pending | 3 sent", idle_out)
+
+    def test_ipc_cli_commands_and_not_running_error(self) -> None:
+        parser = cli.build_parser()
+
+        # edit without any metadata flags rejects locally without IPC
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(cli.edit_cmd(parser.parse_args(["edit"])), 1)
+        self.assertIn("--artist", stderr.getvalue())
+
+        # status / skip / edit / love / unlove / stop happy paths
+        for argv, payload, expected_text in (
+            (
+                ["status"],
+                {"active": None, "stats": {"total_sent": 5, "pending": 1}, "auth_failed": False},
+                "1 pending | 5 sent",
+            ),
+            (["skip"], {"artist": "Tool", "title": "Schism"}, "Skipped scrobble: Tool - Schism"),
+            (
+                ["edit", "--title", "Fixed", "--save"],
+                {"artist": "Tool", "title": "Fixed", "album_artist": "Tool", "saved": True},
+                "Updated track: Tool - Fixed (saved rule)",
+            ),
+            (
+                ["edit", "-a", "Crush 40", "-B", "SEGA SOUND TEAM"],
+                {
+                    "artist": "Crush 40",
+                    "title": "Open Your Heart",
+                    "album_artist": "SEGA SOUND TEAM",
+                    "saved": False,
+                },
+                "Updated track: Crush 40 - Open Your Heart [album artist: SEGA SOUND TEAM]",
+            ),
+            (
+                ["love"],
+                {"artist": "Tool", "title": "Schism", "loved": True},
+                "Loved on Last.fm: Tool - Schism",
+            ),
+            (
+                ["love"],
+                {"artist": "Tool", "title": "Schism", "loved": False},
+                "Unloved on Last.fm: Tool - Schism",
+            ),
+            (["stop"], {"stopping": True}, "Stopping pyscrob daemon."),
+        ):
+            with self.subTest(argv=argv):
+                stdout = io.StringIO()
+                args = parser.parse_args(argv)
+                with (
+                    patch("pyscrob.cli.send_ipc_command", return_value=payload),
+                    redirect_stdout(stdout),
+                ):
+                    self.assertEqual(args.func(args), 0)
+                self.assertIn(expected_text, stdout.getvalue())
+
+        # DaemonNotRunningError yields exit code 1 with clean stderr
+        stderr = io.StringIO()
+        with (
+            patch("pyscrob.cli.send_ipc_command", side_effect=DaemonNotRunningError("not running")),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(cli.status_cmd(parser.parse_args(["status"])), 1)
+        self.assertIn("not running", stderr.getvalue())
 
     def test_auth_cmd_rejects_empty_credentials(self) -> None:
         mem_db = Storage(":memory:")

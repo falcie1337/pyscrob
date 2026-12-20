@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -122,6 +123,68 @@ class TestStorage(unittest.TestCase):
                 with Storage() as db:
                     db.set_kv("k", "v")
             self.assertTrue((custom_data / "pyscrob.db").exists())
+
+    def test_migrates_legacy_database_without_album_artist_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE scrobbles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    artist TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    album TEXT NOT NULL DEFAULT '',
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    timestamp INTEGER NOT NULL,
+                    player_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sent_at INTEGER
+                );
+                CREATE TABLE edit_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    raw_artist TEXT NOT NULL,
+                    raw_title TEXT NOT NULL,
+                    new_artist TEXT,
+                    new_title TEXT,
+                    new_album TEXT,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE (raw_artist, raw_title)
+                );
+                CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO kv_store (key, value) VALUES ('lastfm_session_key', 'keep-me');
+                """
+            )
+            conn.close()
+
+            with Storage(db_path) as db:
+                self.assertEqual(db.get_kv("lastfm_session_key"), "keep-me")
+                db.enqueue_scrobble(
+                    ScrobbleRecord(
+                        track=Track(
+                            artist="Crush 40",
+                            title="Open Your Heart",
+                            album="Sonic Adventure OST",
+                            album_artist="SEGA SOUND TEAM",
+                            duration_sec=313.0,
+                        ),
+                        timestamp=1700001000,
+                        player_name="spotify_player",
+                    )
+                )
+                db.save_edit_rule(
+                    "Crush 40",
+                    "Open Your Heart",
+                    new_artist="Crush 40",
+                    new_album_artist="SEGA SOUND TEAM",
+                )
+                self.assertEqual(db.get_pending_scrobbles()[0].track.album_artist, "SEGA SOUND TEAM")
+                rule = db.find_edit_rule("crush 40", "open your heart")
+                self.assertIsNotNone(rule)
+                assert rule is not None
+                self.assertEqual(rule["album_artist"], "SEGA SOUND TEAM")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 from collections.abc import Sequence
+from unittest.mock import MagicMock, patch
 
 import pylast
 
@@ -10,6 +11,7 @@ from pyscrob.scrobbler import (
     BATCH_LIMIT,
     MAX_BACKOFF_SEC,
     FailureKind,
+    LastFmClient,
     ScrobbleWorker,
     classify_scrobble_error,
 )
@@ -219,6 +221,74 @@ class TestClassifyScrobbleError(unittest.TestCase):
                 )
 
         self.assertIsNone(classify_scrobble_error(TypeError("bug")))
+
+
+class TestLastFmClientLove(unittest.IsolatedAsyncioTestCase):
+    async def test_is_track_loved_caches_username_and_handles_track_not_found(self) -> None:
+        fake_network = MagicMock()
+        fake_user = MagicMock()
+        fake_user.get_name.return_value = "alice"
+        fake_network.get_authenticated_user.return_value = fake_user
+
+        with patch("pyscrob.scrobbler.pylast.LastFMNetwork", return_value=fake_network):
+            client = LastFmClient("key", "secret", "sk")
+
+        track = Track(artist="Deftones", title="Digital Bath", duration_sec=255.0)
+        fake_track = MagicMock()
+        fake_track.get_userloved.return_value = True
+
+        with patch("pyscrob.scrobbler.pylast.Track", return_value=fake_track) as mock_track_cls:
+            self.assertTrue(await client.is_track_loved(track))
+            mock_track_cls.assert_called_once_with(
+                "Deftones", "Digital Bath", fake_network, username="alice"
+            )
+
+            # Second call reuses cached username and treats code 6 ("Track not found") as False
+            fake_track.get_userloved.side_effect = pylast.WSError(None, "6", "Track not found")
+            self.assertFalse(await client.is_track_loved(track))
+
+        fake_user.get_name.assert_called_once()
+
+        # unlove_track delegates to pylast track.unlove()
+        await client.unlove_track(track)
+        fake_network.get_track.assert_called_with("Deftones", "Digital Bath")
+        fake_network.get_track.return_value.unlove.assert_called_once()
+
+    async def test_album_artist_forwarded_to_now_playing_and_scrobble_many(self) -> None:
+        fake_network = MagicMock()
+        with patch("pyscrob.scrobbler.pylast.LastFMNetwork", return_value=fake_network):
+            client = LastFmClient("key", "secret", "sk")
+
+        track = Track(
+            artist="Crush 40",
+            title="Open Your Heart",
+            album="Sonic Adventure OST",
+            album_artist="SEGA SOUND TEAM",
+            duration_sec=313.0,
+        )
+        await client.update_now_playing(track)
+        fake_network.update_now_playing.assert_called_once_with(
+            artist="Crush 40",
+            title="Open Your Heart",
+            album="Sonic Adventure OST",
+            album_artist="SEGA SOUND TEAM",
+            duration=313,
+        )
+
+        rec = ScrobbleRecord(track=track, timestamp=1700001000, player_name="spotify_player")
+        await client.scrobble_batch([rec])
+        fake_network.scrobble_many.assert_called_once_with(
+            [
+                {
+                    "artist": "Crush 40",
+                    "title": "Open Your Heart",
+                    "timestamp": 1700001000,
+                    "album": "Sonic Adventure OST",
+                    "album_artist": "SEGA SOUND TEAM",
+                    "duration": 313,
+                }
+            ]
+        )
 
 
 if __name__ == "__main__":

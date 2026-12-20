@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TypedDict
 
@@ -35,6 +35,7 @@ class EditRule(TypedDict):
     artist: str | None
     title: str | None
     album: str | None
+    album_artist: str | None
 
 
 class ArtistPlayCount(TypedDict):
@@ -69,6 +70,7 @@ class Track:
     artist: str
     title: str
     album: str = ""
+    album_artist: str = ""
     duration_sec: float = 0.0
     source_track_id: str = ""
 
@@ -76,6 +78,29 @@ class Track:
     def is_scrobbleable_metadata(self) -> bool:
         """Last.fm requires at least a non-empty artist and title."""
         return bool(self.artist.strip() and self.title.strip())
+
+
+def apply_track_edit(
+    track: Track,
+    *,
+    artist: str | None = None,
+    title: str | None = None,
+    album: str | None = None,
+    album_artist: str | None = None,
+) -> Track:
+    """Apply metadata overrides; changing artist fills album_artist unless explicitly set."""
+    effective_album_artist = (
+        album_artist
+        if album_artist is not None
+        else (artist if artist is not None else track.album_artist)
+    )
+    return replace(
+        track,
+        artist=artist if artist is not None else track.artist,
+        title=title if title is not None else track.title,
+        album=album if album is not None else track.album,
+        album_artist=effective_album_artist,
+    )
 
 
 @dataclass(frozen=True, slots=True)
