@@ -5,11 +5,11 @@ A lightweight CLI Last.fm scrobbler written in Python, designed with cross-platf
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: GPL-3.0](https://img.shields.io/github/license/falcie1337/pyscrob)](LICENSE)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
-![Status: Early Development](https://img.shields.io/badge/status-early%20development-orange)
+![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-brightgreen)
 
 ## Project Status
 
-`pyscrob` is in early development (`v0.1.0`).
+`pyscrob` `v1.0.0` is ready for daily use on Linux.
 
 The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Linux implementation (MPRIS over D-Bus) exists at this stage**.
 
