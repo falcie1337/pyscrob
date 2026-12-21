@@ -109,7 +109,7 @@ export PYSCROB_API_SECRET="your_api_secret"
 pyscrob auth
 ```
 
-Once authorized in your browser, the API credentials and permanent session key are stored in the local SQLite database.
+Once authorized in your browser, the API credentials and permanent session key are stored in the local SQLite database. If the daemon is already running when you re-authenticate, restart it (`pyscrob stop && pyscrob start`) so it picks up the new credentials and resumes submission.
 
 ### Data Storage
 

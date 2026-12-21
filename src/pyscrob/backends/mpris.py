@@ -92,6 +92,7 @@ class MprisBackend:
         self._bus: MessageBus | None = None
         self._snapshots: dict[str, PlayerSnapshot] = {}
         self._callbacks: dict[str, tuple[Any, Any]] = {}
+        self._attaching: dict[str, int] = {}
         self._versions: dict[str, int] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -154,6 +155,7 @@ class MprisBackend:
         for props_iface, callback in self._callbacks.values():
             props_iface.off_properties_changed(callback)
         self._callbacks.clear()
+        self._attaching.clear()
         self._snapshots.clear()
         self._versions.clear()
 
@@ -194,7 +196,8 @@ class MprisBackend:
         if entry is None or current is None:
             return
 
-        version_before = self._versions.get(bus_name, 0)
+        # Bumping version upfront ensures newer refreshes/signals/detaches supersede this call
+        refresh_version = self._bump_version(bus_name)
         props_iface, _ = entry
         try:
             props = await props_iface.call_get_all(PLAYER_IFACE)
@@ -202,8 +205,8 @@ class MprisBackend:
             log.debug("Could not refresh %s: %s", bus_name, exc)
             return
 
-        # Discard stale GetAll response if a fresher signal/attach/detach arrived while in flight
-        if self._versions.get(bus_name, 0) != version_before:
+        # Discard stale GetAll response if a fresher refresh/signal/detach arrived while in flight
+        if self._versions.get(bus_name) != refresh_version:
             return
 
         self._apply_state_update(
@@ -245,7 +248,7 @@ class MprisBackend:
         self._callbacks[bus_name] = (props_iface, on_props_changed)
 
     async def _attach_player(self, bus_name: str) -> None:
-        if self._bus is None or bus_name in self._callbacks:
+        if self._bus is None or bus_name in self._callbacks or bus_name in self._attaching:
             return
 
         player_name = extract_player_name(bus_name)
@@ -253,6 +256,8 @@ class MprisBackend:
             log.debug("Ignoring player %s (%s)", player_name, bus_name)
             return
 
+        attach_version = self._bump_version(bus_name)
+        self._attaching[bus_name] = attach_version
         try:
             intro = await self._bus.introspect(bus_name, MPRIS_PATH)
             proxy = self._bus.get_proxy_object(bus_name, MPRIS_PATH, intro)
@@ -261,9 +266,20 @@ class MprisBackend:
         except DBusError as exc:
             log.debug("Could not attach to %s: %s", bus_name, exc)
             return
+        finally:
+            if self._attaching.get(bus_name) == attach_version:
+                del self._attaching[bus_name]
+
+        # Abort if backend stopped, player detached, or a newer owner replaced it while awaiting
+        if (
+            self._bus is None
+            or bus_name in self._callbacks
+            or self._versions.get(bus_name) != attach_version
+        ):
+            log.debug("Discarding stale attach for %s", bus_name)
+            return
 
         snapshot = self._build_initial_snapshot(bus_name, player_name, initial)
-        self._bump_version(bus_name)
         self._snapshots[bus_name] = snapshot
         self.queue.put_nowait(snapshot)
         self._subscribe_player(bus_name, props_iface)
@@ -328,6 +344,7 @@ class MprisBackend:
 
     def _detach_player(self, bus_name: str) -> None:
         self._bump_version(bus_name)
+        self._attaching.pop(bus_name, None)
         entry = self._callbacks.pop(bus_name, None)
         if entry is not None:
             props_iface, callback = entry

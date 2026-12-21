@@ -382,6 +382,135 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         assert current.track is not None
         self.assertEqual(current.track.title, "Theme of E-102")
 
+    async def test_overlapping_refreshes_discard_older_out_of_order_reply(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.spotify_player"
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="spotify_player",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=Track(artist="Initial", title="Song 0", duration_sec=200.0),
+        )
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        call_count = 0
+
+        async def out_of_order_get_all(_iface: str) -> dict[str, Variant]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                first_started.set()
+                await release_first.wait()
+                title = "Stale Song 1"
+            else:
+                title = "Fresh Song 2"
+            return {
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Artist"]),
+                        "xesam:title": Variant("s", title),
+                        "mpris:length": Variant("x", 200_000_000),
+                    },
+                ),
+            }
+
+        props_iface = MagicMock()
+        props_iface.call_get_all = out_of_order_get_all
+        backend._callbacks[bus_name] = (props_iface, MagicMock())
+
+        # Start Refresh #1 (slow, stale), then start Refresh #2 (fast, fresh)
+        refresh1 = asyncio.create_task(backend._refresh_player(bus_name))
+        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+
+        await backend._refresh_player(bus_name)
+        snap = queue.get_nowait()
+        self.assertIsNotNone(snap.track)
+        assert snap.track is not None
+        self.assertEqual(snap.track.title, "Fresh Song 2")
+
+        # Release Refresh #1 -> older reply must be discarded and must not revert to Stale Song 1
+        release_first.set()
+        await asyncio.wait_for(refresh1, timeout=1.0)
+        self.assertTrue(queue.empty())
+        current = backend._snapshots[bus_name]
+        self.assertIsNotNone(current.track)
+        assert current.track is not None
+        self.assertEqual(current.track.title, "Fresh Song 2")
+
+    async def test_concurrent_attach_deduplicates_and_mid_attach_detach_aborts(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.mpv"
+
+        introspect_started = asyncio.Event()
+        release_introspect = asyncio.Event()
+        introspect_calls = 0
+
+        props_iface = MagicMock()
+        props_iface.call_get_all = AsyncMock(
+            return_value={
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Tool"]),
+                        "xesam:title": Variant("s", "Schism"),
+                        "mpris:length": Variant("x", 400_000_000),
+                    },
+                ),
+            }
+        )
+        fake_proxy = MagicMock()
+        fake_proxy.get_interface.return_value = props_iface
+
+        async def slow_introspect(_bus: str, _path: str) -> object:
+            nonlocal introspect_calls
+            introspect_calls += 1
+            introspect_started.set()
+            await release_introspect.wait()
+            return object()
+
+        fake_bus = MagicMock()
+        fake_bus.introspect = slow_introspect
+        fake_bus.get_proxy_object.return_value = fake_proxy
+        backend._bus = fake_bus
+
+        # 1. Two concurrent attaches for the same player only invoke introspect/subscribe once
+        t1 = asyncio.create_task(backend._attach_player(bus_name))
+        await asyncio.wait_for(introspect_started.wait(), timeout=1.0)
+        t2 = asyncio.create_task(backend._attach_player(bus_name))
+        await asyncio.wait_for(t2, timeout=1.0)
+        release_introspect.set()
+        await asyncio.wait_for(t1, timeout=1.0)
+
+        self.assertEqual(introspect_calls, 1)
+        props_iface.on_properties_changed.assert_called_once()
+        self.assertEqual(queue.qsize(), 1)
+        queue.get_nowait()
+
+        # 2. Player disappearing mid-attach aborts without registering zombie state/callbacks
+        backend._detach_player(bus_name)
+        queue.get_nowait()  # consume STOPPED snapshot from detach
+        props_iface.on_properties_changed.reset_mock()
+        introspect_started.clear()
+        release_introspect.clear()
+
+        t3 = asyncio.create_task(backend._attach_player(bus_name))
+        await asyncio.wait_for(introspect_started.wait(), timeout=1.0)
+        backend._detach_player(bus_name)
+        release_introspect.set()
+        await asyncio.wait_for(t3, timeout=1.0)
+
+        self.assertNotIn(bus_name, backend._callbacks)
+        self.assertNotIn(bus_name, backend._snapshots)
+        self.assertNotIn(bus_name, backend._attaching)
+        props_iface.on_properties_changed.assert_not_called()
+        self.assertTrue(queue.empty())
+
 
 if __name__ == "__main__":
     unittest.main()
