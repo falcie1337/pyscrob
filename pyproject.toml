@@ -5,9 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pyscrob"
 version = "0.1.0"
-description = "A lightweight UNIX MPRIS Last.fm CLI scrobbler tool"
+description = "A lightweight cross-platform Last.fm CLI scrobbler"
 readme = "README.md"
+license = {file = "LICENSE"}
 requires-python = ">=3.11"
+keywords = ["lastfm", "scrobbler", "mpris", "cli", "music"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+]
 dependencies = [
     "pylast>=7.3.0",
     "dbus-fast>=5.2.0; sys_platform == 'linux'",
@@ -19,6 +32,13 @@ maintainers = [
     {name = "Pedro Emanuel", email = "phatano666@gmail.com"}
 ]
 
+[project.urls]
+Homepage = "https://github.com/falcie1337/pyscrob"
+Repository = "https://github.com/falcie1337/pyscrob"
+Issues = "https://github.com/falcie1337/pyscrob/issues"
+
 [project.scripts]
-scrobble = "pyscrob.cli:main"
 pyscrob = "pyscrob.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

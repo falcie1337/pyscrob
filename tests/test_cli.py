@@ -42,7 +42,7 @@ class TestCli(unittest.TestCase):
         parser = cli.build_parser()
         for cmd, expected_func in (
             ("auth", cli.auth_cmd),
-            ("daemon", cli.daemon_cmd),
+            ("start", cli.start_cmd),
             ("status", cli.status_cmd),
             ("skip", cli.skip_cmd),
             ("edit", cli.edit_cmd),
@@ -51,10 +51,17 @@ class TestCli(unittest.TestCase):
             ("watch", cli.watch_cmd),
         ):
             with self.subTest(command=cmd):
-                args = parser.parse_args(["-v", cmd])
-                self.assertTrue(args.verbose)
-                self.assertEqual(args.command, cmd)
-                self.assertIs(args.func, expected_func)
+                before = parser.parse_args(["-v", cmd])
+                self.assertTrue(before.verbose)
+                self.assertEqual(before.command, cmd)
+                self.assertIs(before.func, expected_func)
+
+                after = parser.parse_args([cmd, "--verbose"])
+                self.assertTrue(after.verbose)
+                self.assertEqual(after.command, cmd)
+
+                default = parser.parse_args([cmd])
+                self.assertFalse(default.verbose)
 
         edit_args = parser.parse_args(
             ["edit", "--artist", "Deftones", "--title", "Change", "--album", "White Pony", "--save"]
@@ -300,10 +307,11 @@ class TestCli(unittest.TestCase):
                     self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_API_SECRET))
                     self.assertIsNone(check_db.get_kv(SettingKey.LASTFM_SESSION_KEY))
 
-    def test_daemon_cmd_reports_missing_auth_and_unsupported_platform(self) -> None:
+    def test_start_cmd_foreground_reports_missing_auth_and_unsupported_platform(self) -> None:
         from pyscrob.daemon import DaemonConfigError
 
-        args = cli.build_parser().parse_args(["daemon"])
+        args = cli.build_parser().parse_args(["start", "--foreground"])
+        self.assertTrue(args.foreground)
         for exc, expected in (
             (DaemonConfigError("Run 'pyscrob auth' first."), "pyscrob auth"),
             (NotImplementedError("No media backend implemented"), "No media backend"),
@@ -314,10 +322,84 @@ class TestCli(unittest.TestCase):
                     patch("pyscrob.daemon.run_daemon", side_effect=exc),
                     redirect_stderr(stderr),
                 ):
-                    exit_code = cli.daemon_cmd(args)
+                    exit_code = cli.start_cmd(args)
 
                 self.assertEqual(exit_code, 1)
                 self.assertIn(expected, stderr.getvalue())
+
+    def test_start_cmd_background_spawns_detached_process_and_checks_readiness(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["-v", "start"])
+        self.assertFalse(args.foreground)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp) / "pyscrob"
+            db_path = data_path / "pyscrob.db"
+            with Storage(db_path) as db:
+                db.set_kv(SettingKey.LASTFM_API_KEY, "k")
+                db.set_kv(SettingKey.LASTFM_API_SECRET, "s")
+                db.set_kv(SettingKey.LASTFM_SESSION_KEY, "sk")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 4242
+            fake_proc.poll.return_value = None
+            stdout = io.StringIO()
+
+            with (
+                patch("pyscrob.cli._is_daemon_running", return_value=False),
+                patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
+                patch("pyscrob.backends.create_backend", return_value=MagicMock()),
+                patch("pyscrob.cli.data_dir", return_value=data_path),
+                patch("pyscrob.cli.subprocess.Popen", return_value=fake_proc) as mock_popen,
+                patch("pyscrob.cli._wait_for_daemon_ready", return_value=(True, None)),
+                redirect_stdout(stdout),
+            ):
+                exit_code = cli.start_cmd(args)
+
+            self.assertEqual(exit_code, 0)
+            spawned_cmd = mock_popen.call_args.args[0]
+            self.assertEqual(spawned_cmd[-4:], ["pyscrob.cli", "-v", "start", "--foreground"])
+            self.assertIn("PID 4242", stdout.getvalue())
+            self.assertIn("daemon.log", stdout.getvalue())
+            self.assertTrue((data_path / "daemon.log").exists())
+
+    def test_start_cmd_background_rejects_already_running_and_early_exit(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["start"])
+
+        stderr = io.StringIO()
+        with (
+            patch("pyscrob.cli._is_daemon_running", return_value=True),
+            patch("pyscrob.cli.subprocess.Popen") as mock_popen,
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(cli.start_cmd(args), 1)
+        mock_popen.assert_not_called()
+        self.assertIn("already running", stderr.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp) / "pyscrob"
+            db_path = data_path / "pyscrob.db"
+            with Storage(db_path) as db:
+                db.set_kv(SettingKey.LASTFM_API_KEY, "k")
+                db.set_kv(SettingKey.LASTFM_API_SECRET, "s")
+                db.set_kv(SettingKey.LASTFM_SESSION_KEY, "sk")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 9999
+            stderr = io.StringIO()
+            with (
+                patch("pyscrob.cli._is_daemon_running", return_value=False),
+                patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
+                patch("pyscrob.backends.create_backend", return_value=MagicMock()),
+                patch("pyscrob.cli.data_dir", return_value=data_path),
+                patch("pyscrob.cli.subprocess.Popen", return_value=fake_proc),
+                patch("pyscrob.cli._wait_for_daemon_ready", return_value=(False, 1)),
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(cli.start_cmd(args), 1)
+            self.assertIn("failed to start", stderr.getvalue())
+            self.assertIn("daemon.log", stderr.getvalue())
 
     def test_main_handles_keyboard_interrupt_cleanly(self) -> None:
         stdout = io.StringIO()

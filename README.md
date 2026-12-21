@@ -13,7 +13,7 @@ A lightweight CLI Last.fm scrobbler written in Python, designed with cross-platf
 
 The architecture is being built with cross-platform functionality in mind (using a pluggable backend interface and cross-platform data paths), though **only a Linux implementation (MPRIS over D-Bus) exists at this stage**.
 
-Currently, the full Linux scrobbling pipeline and local IPC controls are implemented: MPRIS listener, playback tracker, SQLite storage, Last.fm batch scrobbler, interactive authentication, background daemon, and IPC-backed CLI commands (`auth`, `daemon`, `status`, `skip`, `edit`, `love`, `stop`, and `watch`). Unit tests cover every layer using mocked dependencies.
+Currently, the full Linux scrobbling pipeline and local IPC controls are implemented: MPRIS listener, playback tracker, SQLite storage, Last.fm batch scrobbler, interactive authentication, background daemon, and IPC-backed CLI commands (`auth`, `start`, `status`, `skip`, `edit`, `love`, `stop`, and `watch`). Unit tests cover every layer using mocked dependencies.
 
 ## Features
 
@@ -24,13 +24,14 @@ Currently, the full Linux scrobbling pipeline and local IPC controls are impleme
 - **Offline Queue:** SQLite-backed persistence and automatic retry mechanism.
 - **Last.fm Integration:** Interactive web authentication (`pyscrob auth`) and batch submission with exponential backoff.
 - **Metadata Editing:** Core support for live editing and persistent rewrite rules.
-- **Scrobbling Daemon (`daemon.py`):** Full end-to-end orchestration of player events, Now Playing updates, periodic threshold checks, offline queuing, and graceful shutdown.
-- **Local IPC & CLI Controls (`ipc.py`):** Unix domain socket (POSIX) / authenticated loopback TCP (Windows) transport powering `status`, `skip`, `edit` (with `--save`), `love`, and `stop`.
+- **Scrobbling Daemon (`daemon.py`):** Launches detached in the background via `pyscrob start` (or foreground with `-f`), orchestrating player events, Now Playing updates, periodic threshold checks, offline queuing, and graceful shutdown.
+- **Local IPC & CLI Controls (`ipc.py`):** Unix domain socket (POSIX) / authenticated loopback TCP (Windows) transport powering `status` (including progress and Last.fm loved state), `skip`, `edit` (with `--album-artist` and `--save`), `love` (toggle love/unlove), and `stop`.
 - **Pluggable Media Backend Interface:** Common interface for OS-specific media listeners.
 
 ### Planned functionality
 
-- User configuration layer (player whitelist/blacklist, custom rules).
+- Declarative settings (`config.toml`) with player whitelist/blacklist and built-in metadata cleaning rules.
+- Optional Python scripting (`hooks.py`) for custom track transforms and scrobble hooks.
 - Windows and macOS media backends.
 
 ## Requirements
@@ -44,6 +45,16 @@ Currently, the full Linux scrobbling pipeline and local IPC controls are impleme
 
 ## Installation
 
+Install from PyPI using `pipx` (recommended for CLI tools) or `pip`:
+
+```bash
+pipx install pyscrob
+# or
+pip install pyscrob
+```
+
+### From Source
+
 Clone the repository and install it in a virtual environment:
 
 ```bash
@@ -55,7 +66,7 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-This installs both `pyscrob` and `scrobble` as CLI commands.
+This installs the `pyscrob` CLI command.
 
 ## Usage
 
@@ -63,27 +74,34 @@ This installs both `pyscrob` and `scrobble` as CLI commands.
 # Authenticate with Last.fm and store the session key locally
 pyscrob auth
 
-# Run the scrobbling daemon (use -v for debug logs)
-pyscrob daemon
-pyscrob -v daemon
+# Start the scrobbling daemon in the background (logs to data_dir/daemon.log)
+pyscrob start
+
+# Or run in the foreground with debug logging
+pyscrob start -f -v
 
 # Control and inspect the running daemon via local IPC
 pyscrob status
 pyscrob skip
-pyscrob edit --artist "Deftones" --title "Change (In the House of Flies)" --save
-pyscrob love
+pyscrob edit -a "Deftones" -t "Change (In the House of Flies)" -A "White Pony" -s
+pyscrob edit -a "Crush 40" -B "SEGA SOUND TEAM"  # separate track artist & album artist
+pyscrob love                                      # toggle loved status on Last.fm
 pyscrob stop
 
-# Stream live media player events to stdout (use -v for debug logs)
+# Stream live media player events to stdout (use -v/--verbose for debug logs)
 pyscrob watch
-pyscrob -v watch
+pyscrob watch -v
 ```
+
+`pyscrob edit` supports stackable flags: `-a/--artist`, `-t/--title`, `-A/--album`, `-B/--album-artist` (defaults to `--artist` when changing track artist), and `-s/--save` to persist a case-insensitive rewrite rule for future plays.
 
 ## Configuration
 
 ### Last.fm API Credentials
 
-Run `pyscrob auth` to authorize your Last.fm account. Credentials can be supplied through environment variables, loaded from previous runs, or entered interactively when prompted:
+First, create a free Last.fm API application at [last.fm/api/account/create](https://www.last.fm/api/account/create) to obtain an **API key** and **shared secret**.
+
+Then run `pyscrob auth` to authorize your Last.fm account. Credentials can be supplied through environment variables, loaded from previous runs, or entered interactively when prompted:
 
 ```bash
 export PYSCROB_API_KEY="your_api_key"
@@ -101,7 +119,7 @@ The SQLite database path is resolved cross-platform via `paths.data_dir()`:
 - **macOS:** `~/Library/Application Support/pyscrob/pyscrob.db`
 - **Windows:** `%LOCALAPPDATA%\pyscrob\pyscrob.db`
 
-The database stores the scrobble queue, metadata rewrite rules, and key-value data, including Last.fm credentials and session information. On POSIX systems, newly created database files are restricted to owner-only permissions (`0600`).
+The database stores the scrobble queue, metadata rewrite rules, and key-value data, including Last.fm credentials and session information. Background daemon logs are written to `daemon.log` in the same directory, and the local IPC socket/endpoint lives in `paths.runtime_dir()`. On POSIX systems, newly created database, log, and IPC endpoint files are restricted to owner-only permissions (`0600`).
 
 ## Architecture & Data Flow
 
@@ -121,15 +139,16 @@ flowchart LR
     Client --> LastFM["Last.fm API"]
 ```
 
-1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged` and subscribes to `PropertiesChanged` on `org.mpris.MediaPlayer2.Player`. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
-2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player source ID, applies optional metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
+1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged`, subscribes to `PropertiesChanged` (including `invalidated` properties) on `org.mpris.MediaPlayer2.Player`, and runs a lightweight reconciliation poll for players that drop signals. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
+2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player source ID, applies metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
 3. **Persistence (`storage.py`)** — Stores three tables in `pyscrob.db` under `paths.data_dir()`:
-   - `scrobbles`: offline retry queue (`pending`/`sent`), attempt counts, error logs, and local play history/stats.
-   - `edit_rules`: persisted case-insensitive metadata overrides.
+   - `scrobbles`: offline retry queue (`pending`/`sent`/`failed`), attempt counts, error logs, and local play history/stats.
+   - `edit_rules`: persisted case-insensitive metadata overrides (artist, title, album, album artist).
    - `kv_store`: Last.fm API credentials and session key.
 
    On POSIX systems, newly created database files are restricted to owner-only permissions (`0600`).
-4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 and backs off exponentially when offline.
+4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 with 3-way error classification: transient outages back off exponentially, auth failures pause submission while keeping plays queued offline, and permanently rejected payloads are marked `failed` so the queue stays unblocked.
+5. **Local IPC (`ipc.py`)** — Exposes a newline-delimited JSON endpoint over a `0600` Unix domain socket (POSIX) or token-authenticated loopback TCP (Windows) for live CLI controls (`status`, `skip`, `edit`, `love`, `stop`) and single-instance detection.
 
 ## Development
 
@@ -171,7 +190,8 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-- Add a user settings layer (opt-in player whitelist/blacklist, daemon defaults).
+- Add declarative user settings (`config.toml`) with player whitelist/blacklist and built-in metadata cleaning rules.
+- Add optional Python scripting (`hooks.py`) for custom track transforms and scrobble hooks.
 - Add additional platform backends (e.g., Windows GSMTC / macOS) using the `MediaBackend` interface.
 
 ## License

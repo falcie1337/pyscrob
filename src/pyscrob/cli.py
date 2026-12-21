@@ -5,13 +5,17 @@ import asyncio
 import getpass
 import logging
 import os
+import subprocess
 import sys
+import time
 import webbrowser
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
-from pyscrob.ipc import IpcError, send_ipc_command
+from pyscrob.ipc import DaemonNotRunningError, IpcError, send_ipc_command
 from pyscrob.models import PlayerSnapshot, SettingKey
+from pyscrob.paths import data_dir, restrict_permissions
 
 
 def _resolve_credential(
@@ -209,7 +213,108 @@ def stop_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def daemon_cmd(args: argparse.Namespace) -> int:
+DAEMON_LOG_FILENAME = "daemon.log"
+DAEMON_START_TIMEOUT_SEC = 3.0
+DAEMON_POLL_STEP_SEC = 0.05
+
+
+def _detached_popen_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {
+            "creationflags": (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            ),
+            "close_fds": True,
+        }
+    return {"start_new_session": True, "close_fds": True}
+
+
+def _is_daemon_running() -> bool:
+    try:
+        asyncio.run(send_ipc_command("status", timeout=1.0))
+        return True
+    except IpcError:
+        return False
+
+
+def _wait_for_daemon_ready(
+    proc: subprocess.Popen[bytes],
+    *,
+    timeout_sec: float = DAEMON_START_TIMEOUT_SEC,
+) -> tuple[bool, int | None]:
+    """Wait until the spawned daemon answers IPC or exits early."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            return False, exit_code
+        try:
+            asyncio.run(send_ipc_command("status", timeout=0.5))
+            return True, None
+        except DaemonNotRunningError:
+            time.sleep(DAEMON_POLL_STEP_SEC)
+        except IpcError:
+            time.sleep(DAEMON_POLL_STEP_SEC)
+    return proc.poll() is None, proc.poll()
+
+
+def _spawn_background_daemon(verbose: bool) -> int:
+    from pyscrob.backends import create_backend
+    from pyscrob.daemon import DaemonConfigError, load_lastfm_credentials
+    from pyscrob.storage import Storage
+
+    if _is_daemon_running():
+        print("Error: pyscrob daemon is already running.", file=sys.stderr)
+        return 1
+
+    try:
+        with Storage() as storage:
+            load_lastfm_credentials(storage)
+        # Validate platform backend support before spawning a detached child
+        create_backend(asyncio.Queue())
+    except (DaemonConfigError, NotImplementedError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    log_path: Path = data_dir() / DAEMON_LOG_FILENAME
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    is_new_log = not log_path.exists()
+
+    cmd = [sys.executable, "-m", "pyscrob.cli"]
+    if verbose:
+        cmd.append("-v")
+    cmd.extend(["start", "--foreground"])
+
+    with log_path.open("ab") as log_file:
+        if is_new_log:
+            restrict_permissions(log_path)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            **_detached_popen_kwargs(),
+        )
+
+    ready, exit_code = _wait_for_daemon_ready(proc)
+    if not ready:
+        print(
+            f"Error: pyscrob daemon failed to start (exit code {exit_code}). "
+            f"Check logs: {log_path}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"pyscrob daemon started (PID {proc.pid}).")
+    print(f"Logs: {log_path}")
+    return 0
+
+
+def start_cmd(args: argparse.Namespace) -> int:
+    if not args.foreground:
+        return _spawn_background_daemon(verbose=args.verbose)
+
     from pyscrob.daemon import DaemonConfigError, run_daemon
 
     try:
@@ -258,21 +363,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="enable debug logging",
     )
 
+    # Allow -v/--verbose after any subcommand without clobbering root -v
+    verbose_parent = argparse.ArgumentParser(add_help=False)
+    verbose_parent.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="enable debug logging",
+    )
+
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    auth = subparsers.add_parser("auth", help="authenticate with Last.fm")
+    auth = subparsers.add_parser(
+        "auth", parents=[verbose_parent], help="authenticate with Last.fm"
+    )
     auth.set_defaults(func=auth_cmd)
 
-    daemon = subparsers.add_parser("daemon", help="start the background scrobbling daemon")
-    daemon.set_defaults(func=daemon_cmd)
+    start = subparsers.add_parser(
+        "start", parents=[verbose_parent], help="start the background scrobbling daemon"
+    )
+    start.add_argument(
+        "-f",
+        "--foreground",
+        action="store_true",
+        help="run in the foreground instead of detaching into the background",
+    )
+    start.set_defaults(func=start_cmd)
 
-    status = subparsers.add_parser("status", help="show current playback and daemon status")
+    status = subparsers.add_parser(
+        "status", parents=[verbose_parent], help="show current playback and daemon status"
+    )
     status.set_defaults(func=status_cmd)
 
-    skip = subparsers.add_parser("skip", help="skip scrobbling the currently playing track")
+    skip = subparsers.add_parser(
+        "skip", parents=[verbose_parent], help="skip scrobbling the currently playing track"
+    )
     skip.set_defaults(func=skip_cmd)
 
-    edit = subparsers.add_parser("edit", help="edit metadata for the currently playing track")
+    edit = subparsers.add_parser(
+        "edit", parents=[verbose_parent], help="edit metadata for the currently playing track"
+    )
     edit.add_argument("-a", "--artist", help="override track artist")
     edit.add_argument("-t", "--title", help="override track title")
     edit.add_argument("-A", "--album", help="override track album")
@@ -291,14 +422,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     love = subparsers.add_parser(
         "love",
+        parents=[verbose_parent],
         help="love or unlove the currently playing track on Last.fm",
     )
     love.set_defaults(func=love_cmd)
 
-    stop = subparsers.add_parser("stop", help="stop the running background daemon")
+    stop = subparsers.add_parser(
+        "stop", parents=[verbose_parent], help="stop the running background daemon"
+    )
     stop.set_defaults(func=stop_cmd)
 
-    watch = subparsers.add_parser("watch", help="debug: print live media player events to stdout")
+    watch = subparsers.add_parser(
+        "watch", parents=[verbose_parent], help="debug: print live media player events to stdout"
+    )
     watch.set_defaults(func=watch_cmd)
 
     return parser
