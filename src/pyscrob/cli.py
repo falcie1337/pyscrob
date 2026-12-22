@@ -13,6 +13,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from pyscrob.config import (
+    AppConfig,
+    ConfigError,
+    PlayerMode,
+    config_path,
+    ensure_default_config,
+    load_config,
+    set_config_value,
+    update_player_list,
+)
 from pyscrob.ipc import DaemonNotRunningError, IpcError, send_ipc_command
 from pyscrob.models import PlayerSnapshot, SettingKey
 from pyscrob.paths import data_dir, restrict_permissions
@@ -259,6 +269,132 @@ def _wait_for_daemon_ready(
     return proc.poll() is None, proc.poll()
 
 
+def _print_restart_hint_if_running() -> None:
+    if _is_daemon_running():
+        print("Note: Restart the daemon ('pyscrob stop && pyscrob start') to apply changes.")
+
+
+def _format_config(cfg: AppConfig, path: Path) -> str:
+    allowed = ", ".join(cfg.players.allowed) if cfg.players.allowed else "(none)"
+    ignored = ", ".join(cfg.players.ignored) if cfg.players.ignored else "(none)"
+    return "\n".join(
+        [
+            f"Config file: {path}",
+            "[players]",
+            f"  mode    = {cfg.players.mode.value}",
+            f"  allowed = {allowed}",
+            f"  ignored = {ignored}",
+            "[scrobbling]",
+            f"  min_track_duration_sec = {cfg.scrobbling.min_track_duration_sec}",
+            f"  threshold_percent      = {cfg.scrobbling.threshold_percent}",
+            f"  max_threshold_sec      = {cfg.scrobbling.max_threshold_sec}",
+        ]
+    )
+
+
+def _format_players(cfg: AppConfig, seen_players: list[str]) -> str:
+    lines = [f"Player mode: {cfg.players.mode.value}"]
+    allowed_set = set(cfg.players.allowed)
+    ignored_set = set(cfg.players.ignored)
+
+    # Preserve discovery recency first, then append any configured players not yet seen
+    all_names: list[str] = list(seen_players)
+    for name in (*cfg.players.allowed, *cfg.players.ignored):
+        if name not in all_names:
+            all_names.append(name)
+
+    if not all_names:
+        lines.append("No media players detected yet. Play media with 'pyscrob start' or 'pyscrob watch' running.")
+        return "\n".join(lines)
+
+    seen_set = set(seen_players)
+    for name in all_names:
+        origin = "seen" if name in seen_set else "configured"
+        if cfg.players.mode is PlayerMode.WHITELIST:
+            if name in allowed_set:
+                lines.append(f"  [x] {name} (allowed, {origin})")
+            else:
+                lines.append(f"  [ ] {name} (not allowed, {origin})")
+        else:
+            if name in ignored_set:
+                lines.append(f"  [-] {name} (ignored, {origin})")
+            else:
+                lines.append(f"  [x] {name} (tracked, {origin})")
+    return "\n".join(lines)
+
+
+def config_cmd(args: argparse.Namespace) -> int:
+    action = args.config_action or "show"
+    try:
+        if action == "path":
+            print(config_path())
+            return 0
+        if action == "init":
+            target, created = ensure_default_config()
+            if created:
+                print(f"Created default config: {target}")
+            else:
+                print(f"Config already exists: {target}")
+            return 0
+        if action == "show":
+            target = config_path()
+            cfg = load_config(target)
+            print(_format_config(cfg, target))
+            return 0
+        if action == "set":
+            cfg = set_config_value(args.key, args.value)
+            print(f"Updated {args.key} = {args.value}")
+            print(_format_config(cfg, config_path()))
+            _print_restart_hint_if_running()
+            return 0
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def players_cmd(args: argparse.Namespace) -> int:
+    from pyscrob.storage import Storage
+
+    action = args.players_action or "list"
+    try:
+        if action == "list":
+            cfg = load_config()
+            with Storage() as storage:
+                seen = storage.get_seen_players()
+            print(_format_players(cfg, seen))
+            return 0
+        if action == "mode":
+            cfg = set_config_value("players.mode", args.mode)
+            print(f"Player mode set to: {cfg.players.mode.value}")
+            _print_restart_hint_if_running()
+            return 0
+        if action == "allow":
+            cfg = update_player_list("allowed", args.player, add=True)
+            print(f"Allowed player: {args.player.strip().lower()} (allowed: {', '.join(cfg.players.allowed)})")
+            _print_restart_hint_if_running()
+            return 0
+        if action == "disallow":
+            update_player_list("allowed", args.player, add=False)
+            print(f"Removed from allowed players: {args.player.strip().lower()}")
+            _print_restart_hint_if_running()
+            return 0
+        if action == "ignore":
+            cfg = update_player_list("ignored", args.player, add=True)
+            print(f"Ignored player: {args.player.strip().lower()} (ignored: {', '.join(cfg.players.ignored)})")
+            _print_restart_hint_if_running()
+            return 0
+        if action == "unignore":
+            update_player_list("ignored", args.player, add=False)
+            print(f"Removed from ignored players: {args.player.strip().lower()}")
+            _print_restart_hint_if_running()
+            return 0
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _spawn_background_daemon(verbose: bool) -> int:
     from pyscrob.backends import create_backend
     from pyscrob.daemon import DaemonConfigError, load_lastfm_credentials
@@ -269,11 +405,13 @@ def _spawn_background_daemon(verbose: bool) -> int:
         return 1
 
     try:
+        ensure_default_config()
+        app_cfg = load_config()
         with Storage() as storage:
             load_lastfm_credentials(storage)
         # Validate platform backend support before spawning a detached child
         create_backend(asyncio.Queue())
-    except (DaemonConfigError, NotImplementedError) as exc:
+    except (ConfigError, DaemonConfigError, NotImplementedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -308,6 +446,11 @@ def _spawn_background_daemon(verbose: bool) -> int:
 
     print(f"pyscrob daemon started (PID {proc.pid}).")
     print(f"Logs: {log_path}")
+    if app_cfg.players.mode is PlayerMode.WHITELIST and not app_cfg.players.allowed:
+        print(
+            "Note: Whitelist mode is active with no allowed players yet. "
+            "Play media then run 'pyscrob players' to enable players."
+        )
     return 0
 
 
@@ -319,7 +462,7 @@ def start_cmd(args: argparse.Namespace) -> int:
 
     try:
         asyncio.run(run_daemon())
-    except (DaemonConfigError, IpcError, NotImplementedError) as exc:
+    except (ConfigError, DaemonConfigError, IpcError, NotImplementedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -337,13 +480,15 @@ def _format_snapshot(snap: PlayerSnapshot) -> str:
 
 async def _run_watch() -> None:
     from pyscrob.backends import create_backend
+    from pyscrob.storage import Storage
 
     queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
-    async with create_backend(queue):
-        print("Watching media players... (press Ctrl-C to stop)")
-        while True:
-            snap = await queue.get()
-            print(_format_snapshot(snap))
+    with Storage() as storage:
+        async with create_backend(queue, on_player_seen=storage.record_seen_player):
+            print("Watching media players... (press Ctrl-C to stop)")
+            while True:
+                snap = await queue.get()
+                print(_format_snapshot(snap))
 
 
 def watch_cmd(args: argparse.Namespace) -> int:
@@ -431,6 +576,48 @@ def build_parser() -> argparse.ArgumentParser:
         "stop", parents=[verbose_parent], help="stop the running background daemon"
     )
     stop.set_defaults(func=stop_cmd)
+
+    players = subparsers.add_parser(
+        "players",
+        parents=[verbose_parent],
+        help="list detected media players and manage whitelist/blacklist",
+    )
+    players.set_defaults(func=players_cmd, players_action="list")
+    players_sub = players.add_subparsers(dest="players_action")
+
+    players_sub.add_parser("list", parents=[verbose_parent], help="list detected and configured players")
+    players_mode = players_sub.add_parser(
+        "mode", parents=[verbose_parent], help="set filtering mode (whitelist or blacklist)"
+    )
+    players_mode.add_argument("mode", choices=["whitelist", "blacklist"])
+    for action_name, help_text in (
+        ("allow", "add a player to the whitelist"),
+        ("disallow", "remove a player from the whitelist"),
+        ("ignore", "add a player to the blacklist"),
+        ("unignore", "remove a player from the blacklist"),
+    ):
+        sub = players_sub.add_parser(action_name, parents=[verbose_parent], help=help_text)
+        sub.add_argument("player", help="player name (as shown by 'pyscrob players')")
+
+    config = subparsers.add_parser(
+        "config",
+        parents=[verbose_parent],
+        help="inspect, initialize, or edit config.toml settings",
+    )
+    config.set_defaults(func=config_cmd, config_action="show")
+    config_sub = config.add_subparsers(dest="config_action")
+    config_sub.add_parser("show", parents=[verbose_parent], help="show effective settings")
+    config_sub.add_parser("path", parents=[verbose_parent], help="print path to config.toml")
+    config_sub.add_parser(
+        "init", parents=[verbose_parent], help="create a starter config.toml if missing"
+    )
+    config_set = config_sub.add_parser(
+        "set",
+        parents=[verbose_parent],
+        help="update a setting in config.toml (requires pyscrob[config])",
+    )
+    config_set.add_argument("key", help="setting key (e.g. scrobbling.threshold_percent)")
+    config_set.add_argument("value", help="new value")
 
     watch = subparsers.add_parser(
         "watch", parents=[verbose_parent], help="debug: print live media player events to stdout"

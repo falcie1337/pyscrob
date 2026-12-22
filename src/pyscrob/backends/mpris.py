@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from typing import Any, Self
 
-from dbus_fast import BusType, DBusError, Variant
+from dbus_fast import BusType, DBusError, InterfaceNotFoundError, Variant
 from dbus_fast.aio import MessageBus
 
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, Track
@@ -19,8 +20,35 @@ PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 USEC_PER_SEC = 1_000_000.0
 DEFAULT_POLL_INTERVAL_SEC = 2.0
+RESTART_START_WINDOW_SEC = 3.0       # covers Seeked(0) and a 2s poll tick after wrap-around
+RESTART_MIN_DROP_SEC = 10.0          # minimum backward jump for standard tracks
+RESTART_DURATION_DROP_RATIO = 0.75   # Pano-style: backward jump > 75% of track duration
 
 _MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
+
+
+def is_track_restart(prev_pos: float, new_pos: float, duration_sec: float) -> bool:
+    """Detect whether a backward position jump represents a genuine track restart/loop."""
+    if new_pos < 0.0 or prev_pos <= new_pos:
+        return False
+
+    drop = prev_pos - new_pos
+
+    # Criterion 1 (Pano-style proportional jump): dropped > 75% of track duration
+    if duration_sec > 0.0 and drop > duration_sec * RESTART_DURATION_DROP_RATIO:
+        return True
+
+    # Criterion 2 (return to start window): returned to <= 3s after playing past the start
+    min_drop = (
+        min(RESTART_MIN_DROP_SEC, duration_sec * 0.25)
+        if duration_sec > 0.0
+        else RESTART_MIN_DROP_SEC
+    )
+    return (
+        new_pos <= RESTART_START_WINDOW_SEC
+        and prev_pos > RESTART_START_WINDOW_SEC
+        and drop >= min_drop
+    )
 
 
 def parse_mpris_status(raw: str | None) -> PlaybackStatus:
@@ -81,6 +109,7 @@ class MprisBackend:
         allowed_players: set[str] | None = None,
         ignored_players: set[str] | None = None,
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
+        on_player_seen: Callable[[str], None] | None = None,
     ) -> None:
         self.queue = queue
         self.allowed_players = (
@@ -88,18 +117,22 @@ class MprisBackend:
         )
         self.ignored_players = {p.lower() for p in ignored_players} if ignored_players else set()
         self._poll_interval_sec = poll_interval_sec
+        self._on_player_seen = on_player_seen
 
         self._bus: MessageBus | None = None
         self._snapshots: dict[str, PlayerSnapshot] = {}
         self._callbacks: dict[str, tuple[Any, Any]] = {}
+        self._seek_callbacks: dict[str, tuple[Any, Any]] = {}
+        self._last_positions: dict[str, float] = {}
         self._attaching: dict[str, int] = {}
         self._versions: dict[str, int] = {}
+        self._version_seq: int = 0
         self._tasks: set[asyncio.Task[Any]] = set()
 
     def _bump_version(self, bus_name: str) -> int:
-        version = self._versions.get(bus_name, 0) + 1
-        self._versions[bus_name] = version
-        return version
+        self._version_seq += 1
+        self._versions[bus_name] = self._version_seq
+        return self._version_seq
 
     def _spawn_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -155,6 +188,10 @@ class MprisBackend:
         for props_iface, callback in self._callbacks.values():
             props_iface.off_properties_changed(callback)
         self._callbacks.clear()
+        for player_iface, seek_cb in self._seek_callbacks.values():
+            player_iface.off_seeked(seek_cb)
+        self._seek_callbacks.clear()
+        self._last_positions.clear()
         self._attaching.clear()
         self._snapshots.clear()
         self._versions.clear()
@@ -209,12 +246,16 @@ class MprisBackend:
         if self._versions.get(bus_name) != refresh_version:
             return
 
-        self._apply_state_update(
+        new_pos = _usec_to_sec(_get_unwrapped(props, "Position")) if "Position" in props else None
+        changed = self._apply_state_update(
             bus_name,
             new_status=parse_mpris_status(_get_unwrapped(props, "PlaybackStatus")),
             new_track=parse_metadata(_get_unwrapped(props, "Metadata")),
+            new_pos=new_pos,
             source="refresh",
         )
+        if not changed and new_pos is not None:
+            self._handle_position_update(bus_name, new_pos, source="refresh")
 
     def _build_initial_snapshot(
         self,
@@ -222,15 +263,27 @@ class MprisBackend:
         player_name: str,
         initial: dict[str, Any],
     ) -> PlayerSnapshot:
+        status = parse_mpris_status(_get_unwrapped(initial, "PlaybackStatus"))
+        track = parse_metadata(_get_unwrapped(initial, "Metadata"))
+        pos_sec = (
+            0.0
+            if status == PlaybackStatus.STOPPED or track is None
+            else _usec_to_sec(_get_unwrapped(initial, "Position"))
+        )
         return PlayerSnapshot(
             player_name=player_name,
             source_id=bus_name,
-            status=parse_mpris_status(_get_unwrapped(initial, "PlaybackStatus")),
-            track=parse_metadata(_get_unwrapped(initial, "Metadata")),
-            position_sec=_usec_to_sec(_get_unwrapped(initial, "Position")),
+            status=status,
+            track=track,
+            position_sec=pos_sec,
         )
 
-    def _subscribe_player(self, bus_name: str, props_iface: Any) -> None:
+    def _subscribe_player(
+        self,
+        bus_name: str,
+        props_iface: Any,
+        player_iface: Any | None = None,
+    ) -> None:
         def on_props_changed(
             interface_name: str,
             changed: dict[str, Variant],
@@ -247,21 +300,39 @@ class MprisBackend:
         props_iface.on_properties_changed(on_props_changed)
         self._callbacks[bus_name] = (props_iface, on_props_changed)
 
+        if player_iface is not None and hasattr(player_iface, "on_seeked"):
+            def on_seeked(position_usec: int) -> None:
+                # Invalidate any in-flight GetAll poll so stale pre-seek positions are discarded
+                self._bump_version(bus_name)
+                self._handle_position_update(
+                    bus_name,
+                    _usec_to_sec(position_usec),
+                    source="seeked",
+                )
+
+            player_iface.on_seeked(on_seeked)
+            self._seek_callbacks[bus_name] = (player_iface, on_seeked)
+
     async def _attach_player(self, bus_name: str) -> None:
         if self._bus is None or bus_name in self._callbacks or bus_name in self._attaching:
             return
 
         player_name = extract_player_name(bus_name)
+        if self._on_player_seen is not None:
+            self._on_player_seen(player_name)
         if not self._is_player_allowed(player_name):
             log.debug("Ignoring player %s (%s)", player_name, bus_name)
             return
 
         attach_version = self._bump_version(bus_name)
         self._attaching[bus_name] = attach_version
+        player_iface: Any | None = None
         try:
             intro = await self._bus.introspect(bus_name, MPRIS_PATH)
             proxy = self._bus.get_proxy_object(bus_name, MPRIS_PATH, intro)
             props_iface = proxy.get_interface(PROPS_IFACE)
+            with contextlib.suppress(InterfaceNotFoundError):
+                player_iface = proxy.get_interface(PLAYER_IFACE)
             initial = await props_iface.call_get_all(PLAYER_IFACE)
         except DBusError as exc:
             log.debug("Could not attach to %s: %s", bus_name, exc)
@@ -281,8 +352,9 @@ class MprisBackend:
 
         snapshot = self._build_initial_snapshot(bus_name, player_name, initial)
         self._snapshots[bus_name] = snapshot
+        self._last_positions[bus_name] = snapshot.position_sec
         self.queue.put_nowait(snapshot)
-        self._subscribe_player(bus_name, props_iface)
+        self._subscribe_player(bus_name, props_iface, player_iface)
         log.info(
             "Attached to MPRIS player: %s (%s) [%s | %s]",
             player_name,
@@ -298,16 +370,33 @@ class MprisBackend:
         new_status: PlaybackStatus,
         new_track: Track | None,
         source: str,
-    ) -> None:
+        new_pos: float | None = None,
+    ) -> bool:
         current = self._snapshots.get(bus_name)
         if current is None:
-            return
+            return False
 
-        snapshot = replace(current, status=new_status, track=new_track)
-        if snapshot == current:
-            return
+        if new_status == current.status and new_track == current.track:
+            return False
 
+        track_changed = new_track != current.track
+        if new_status == PlaybackStatus.STOPPED or new_track is None:
+            pos_sec = 0.0
+        elif new_pos is not None:
+            pos_sec = new_pos
+        elif track_changed:
+            pos_sec = 0.0
+        else:
+            pos_sec = self._last_positions.get(bus_name, current.position_sec)
+        snapshot = replace(
+            current,
+            status=new_status,
+            track=new_track,
+            position_sec=pos_sec,
+            restarted=False,
+        )
         self._snapshots[bus_name] = snapshot
+        self._last_positions[bus_name] = pos_sec
         log.debug(
             "MPRIS snapshot (%s) [%s]: %s | %s",
             source,
@@ -316,43 +405,89 @@ class MprisBackend:
             f"{snapshot.track.artist} - {snapshot.track.title}" if snapshot.track else "(no track)",
         )
         self.queue.put_nowait(snapshot)
+        return True
+
+    def _handle_position_update(self, bus_name: str, new_pos: float, *, source: str) -> None:
+        current = self._snapshots.get(bus_name)
+        if current is None:
+            return
+
+        prev_pos = self._last_positions.get(bus_name, current.position_sec)
+        self._last_positions[bus_name] = new_pos
+
+        if (
+            current.status == PlaybackStatus.PLAYING
+            and current.track is not None
+            and is_track_restart(prev_pos, new_pos, current.track.duration_sec)
+        ):
+            updated = replace(current, position_sec=new_pos, restarted=False)
+            self._snapshots[bus_name] = updated
+            log.debug(
+                "MPRIS repeat/restart (%s) [%s]: %.1fs -> %.1fs | %s - %s",
+                source,
+                updated.player_name,
+                prev_pos,
+                new_pos,
+                current.track.artist,
+                current.track.title,
+            )
+            self.queue.put_nowait(replace(updated, restarted=True))
 
     def _handle_properties_changed(self, bus_name: str, changed: dict[str, Variant]) -> None:
-        if "PlaybackStatus" not in changed and "Metadata" not in changed:
+        if "PlaybackStatus" not in changed and "Metadata" not in changed and "Position" not in changed:
             return
         current = self._snapshots.get(bus_name)
         if current is None:
             return
 
         self._bump_version(bus_name)
-        new_status = (
-            parse_mpris_status(_get_unwrapped(changed, "PlaybackStatus"))
-            if "PlaybackStatus" in changed
-            else current.status
-        )
-        new_track = (
-            parse_metadata(_get_unwrapped(changed, "Metadata"))
-            if "Metadata" in changed
-            else current.track
-        )
-        self._apply_state_update(
-            bus_name,
-            new_status=new_status,
-            new_track=new_track,
-            source="signal",
-        )
+        new_pos = _usec_to_sec(_get_unwrapped(changed, "Position")) if "Position" in changed else None
+        state_changed = False
+        if "PlaybackStatus" in changed or "Metadata" in changed:
+            new_status = (
+                parse_mpris_status(_get_unwrapped(changed, "PlaybackStatus"))
+                if "PlaybackStatus" in changed
+                else current.status
+            )
+            new_track = (
+                parse_metadata(_get_unwrapped(changed, "Metadata"))
+                if "Metadata" in changed
+                else current.track
+            )
+            state_changed = self._apply_state_update(
+                bus_name,
+                new_status=new_status,
+                new_track=new_track,
+                new_pos=new_pos,
+                source="signal",
+            )
+        if not state_changed and new_pos is not None:
+            self._handle_position_update(bus_name, new_pos, source="signal")
 
     def _detach_player(self, bus_name: str) -> None:
-        self._bump_version(bus_name)
+        # Removing the version entry invalidates any in-flight attach/refresh without leaking keys
+        self._versions.pop(bus_name, None)
         self._attaching.pop(bus_name, None)
+        self._last_positions.pop(bus_name, None)
         entry = self._callbacks.pop(bus_name, None)
         if entry is not None:
             props_iface, callback = entry
             props_iface.off_properties_changed(callback)
 
+        seek_entry = self._seek_callbacks.pop(bus_name, None)
+        if seek_entry is not None:
+            player_iface, seek_cb = seek_entry
+            player_iface.off_seeked(seek_cb)
+
         previous = self._snapshots.pop(bus_name, None)
         if previous is not None:
             log.info("Detached from MPRIS player: %s", previous.player_name)
             self.queue.put_nowait(
-                replace(previous, status=PlaybackStatus.STOPPED, track=None)
+                replace(
+                    previous,
+                    status=PlaybackStatus.STOPPED,
+                    track=None,
+                    position_sec=0.0,
+                    restarted=False,
+                )
             )

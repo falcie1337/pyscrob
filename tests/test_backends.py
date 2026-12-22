@@ -16,6 +16,7 @@ class TestCreateBackend(unittest.TestCase):
         fake_mpris_mod = types.ModuleType("pyscrob.backends.mpris")
         setattr(fake_mpris_mod, "MprisBackend", fake_mpris_cls)
 
+        on_seen = MagicMock()
         with (
             patch("pyscrob.backends.sys.platform", "linux"),
             patch.dict(sys.modules, {"pyscrob.backends.mpris": fake_mpris_mod}),
@@ -24,6 +25,7 @@ class TestCreateBackend(unittest.TestCase):
                 queue,
                 allowed_players={"Spotify", "MPV"},
                 ignored_players={"VLC"},
+                on_player_seen=on_seen,
             )
 
         self.assertIs(backend, fake_instance)
@@ -31,6 +33,7 @@ class TestCreateBackend(unittest.TestCase):
             queue=queue,
             allowed_players={"Spotify", "MPV"},
             ignored_players={"VLC"},
+            on_player_seen=on_seen,
         )
 
     def test_unsupported_platforms_raise_not_implemented(self) -> None:

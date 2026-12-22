@@ -15,6 +15,7 @@ from pyscrob.backends.mpris import (  # noqa: E402
     PLAYER_IFACE,
     MprisBackend,
     extract_player_name,
+    is_track_restart,
     parse_metadata,
     parse_mpris_status,
 )
@@ -93,6 +94,25 @@ class TestMprisParsing(unittest.TestCase):
         assert bool_len is not None
         self.assertEqual(bool_len.duration_sec, 0.0)
 
+    def test_is_track_restart_hybrid_heuristic(self) -> None:
+        # Criterion 1: proportional backward jump > 75% of track duration (even outside 3s window)
+        self.assertTrue(is_track_restart(398.0, 4.5, 400.0))
+        self.assertTrue(is_track_restart(190.0, 20.0, 200.0))
+
+        # Criterion 2: return to <= 3s start window after playing past start
+        self.assertTrue(is_track_restart(20.0, 0.0, 200.0))
+        self.assertTrue(is_track_restart(28.0, 1.0, 30.0))
+        self.assertTrue(is_track_restart(10.0, 1.0, 30.0))
+        self.assertTrue(is_track_restart(20.0, 0.0, 0.0))  # unknown duration fallback
+
+        # Non-restarts: forward progress, micro-jitter at start, mid-song rewinds, negative pos
+        self.assertFalse(is_track_restart(10.0, 12.0, 200.0))
+        self.assertFalse(is_track_restart(2.0, 0.0, 200.0))
+        self.assertFalse(is_track_restart(5.0, 0.0, 200.0))
+        self.assertFalse(is_track_restart(230.0, 210.0, 313.0))
+        self.assertFalse(is_track_restart(150.0, 40.0, 200.0))
+        self.assertFalse(is_track_restart(50.0, -1.0, 200.0))
+
 
 class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
     async def test_player_filtering_allowed_and_ignored(self) -> None:
@@ -150,13 +170,20 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
             source_id=bus_name,
             status=PlaybackStatus.PLAYING,
             track=Track(artist="Tool", title="Lateralus", duration_sec=564.0),
+            position_sec=123.0,
         )
+        backend._last_positions[bus_name] = 123.0
+        backend._bump_version(bus_name)
 
         backend._detach_player(bus_name)
         props_iface.off_properties_changed.assert_called_once_with(callback)
         stopped_snap = queue.get_nowait()
         self.assertEqual(stopped_snap.status, PlaybackStatus.STOPPED)
         self.assertIsNone(stopped_snap.track)
+        self.assertEqual(stopped_snap.position_sec, 0.0)
+        self.assertFalse(stopped_snap.restarted)
+        self.assertNotIn(bus_name, backend._versions)
+        self.assertNotIn(bus_name, backend._last_positions)
 
         # Verify stop() awaits cancelled tasks, clears callbacks/snapshots, and disconnects bus
         pending_task = asyncio.create_task(asyncio.sleep(10))
@@ -510,6 +537,152 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(bus_name, backend._attaching)
         props_iface.on_properties_changed.assert_not_called()
         self.assertTrue(queue.empty())
+
+    async def test_on_player_seen_fires_even_when_player_is_not_whitelisted(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        seen: list[str] = []
+        backend = MprisBackend(queue, allowed_players=set(), on_player_seen=seen.append)
+        backend._bus = MagicMock()
+
+        await backend._attach_player("org.mpris.MediaPlayer2.firefox.instance_1_18")
+        await backend._attach_player("org.mpris.MediaPlayer2.spotify_player")
+
+        self.assertEqual(seen, ["firefox", "spotify_player"])
+        self.assertEqual(backend._callbacks, {})
+        self.assertTrue(queue.empty())
+
+    async def test_position_wrap_around_and_seeked_emit_restarted_without_false_triggers(
+        self,
+    ) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.soloist"
+        song = Track(artist="Crush 40", title="Open Your Heart", duration_sec=313.0)
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="soloist",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=song,
+            position_sec=0.0,
+        )
+        backend._last_positions[bus_name] = 0.0
+
+        def make_props(pos_sec: float) -> dict[str, Variant]:
+            return {
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Crush 40"]),
+                        "xesam:title": Variant("s", "Open Your Heart"),
+                        "mpris:length": Variant("x", 313_000_000),
+                    },
+                ),
+                "Position": Variant("x", int(pos_sec * 1_000_000)),
+            }
+
+        props_iface = MagicMock()
+        player_iface = MagicMock()
+        backend._subscribe_player(bus_name, props_iface, player_iface)
+
+        # Forward progress ticks emit nothing
+        for pos in (10.0, 120.0, 230.0):
+            props_iface.call_get_all = AsyncMock(return_value=make_props(pos))
+            await backend._refresh_player(bus_name)
+        self.assertTrue(queue.empty())
+
+        # Mid-song rewind (230s -> 210s) is outside REPEAT_START_WINDOW_SEC -> must NOT trigger repeat
+        props_iface.call_get_all = AsyncMock(return_value=make_props(210.0))
+        await backend._refresh_player(bus_name)
+        self.assertTrue(queue.empty())
+
+        # Loop wrap-around (210s -> 1.5s) -> emits restarted=True while stored snapshot keeps restarted=False
+        props_iface.call_get_all = AsyncMock(return_value=make_props(1.5))
+        await backend._refresh_player(bus_name)
+        snap = queue.get_nowait()
+        self.assertTrue(snap.restarted)
+        self.assertEqual(snap.position_sec, 1.5)
+        self.assertFalse(backend._snapshots[bus_name].restarted)
+
+        # Advance again and fire MPRIS Seeked(0) -> emits restarted=True immediately
+        backend._last_positions[bus_name] = 90.0
+        _, seek_cb = backend._seek_callbacks[bus_name]
+        seek_cb(0)
+        seek_snap = queue.get_nowait()
+        self.assertTrue(seek_snap.restarted)
+        self.assertEqual(seek_snap.position_sec, 0.0)
+
+        # PropertiesChanged carrying Position also detects restarts
+        backend._last_positions[bus_name] = 180.0
+        backend._handle_properties_changed(bus_name, {"Position": Variant("x", 1_000_000)})
+        prop_snap = queue.get_nowait()
+        self.assertTrue(prop_snap.restarted)
+        self.assertEqual(prop_snap.position_sec, 1.0)
+
+    async def test_seeked_invalidates_inflight_get_all_to_prevent_duplicate_restart(self) -> None:
+        queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
+        backend = MprisBackend(queue)
+        bus_name = "org.mpris.MediaPlayer2.soloist"
+        song = Track(artist="Crush 40", title="Open Your Heart", duration_sec=180.0)
+        backend._snapshots[bus_name] = PlayerSnapshot(
+            player_name="soloist",
+            source_id=bus_name,
+            status=PlaybackStatus.PLAYING,
+            track=song,
+            position_sec=178.0,
+        )
+        backend._last_positions[bus_name] = 178.0
+
+        get_all_started = asyncio.Event()
+        release_get_all = asyncio.Event()
+
+        def make_props(pos_sec: float) -> dict[str, Variant]:
+            return {
+                "PlaybackStatus": Variant("s", "Playing"),
+                "Metadata": Variant(
+                    "a{sv}",
+                    {
+                        "xesam:artist": Variant("as", ["Crush 40"]),
+                        "xesam:title": Variant("s", "Open Your Heart"),
+                        "mpris:length": Variant("x", 180_000_000),
+                    },
+                ),
+                "Position": Variant("x", int(pos_sec * 1_000_000)),
+            }
+
+        async def slow_stale_get_all(_iface: str) -> dict[str, Variant]:
+            get_all_started.set()
+            await release_get_all.wait()
+            return make_props(179.0)
+
+        props_iface = MagicMock()
+        props_iface.call_get_all = slow_stale_get_all
+        player_iface = MagicMock()
+        backend._subscribe_player(bus_name, props_iface, player_iface)
+        _, seek_cb = backend._seek_callbacks[bus_name]
+
+        # 1. Start in-flight GetAll poll that will return pre-loop 179s
+        refresh_task = asyncio.create_task(backend._refresh_player(bus_name))
+        await asyncio.wait_for(get_all_started.wait(), timeout=1.0)
+
+        # 2. Track loops and Seeked(0) fires while GetAll is suspended -> emits restarted=True once
+        seek_cb(0)
+        first = queue.get_nowait()
+        self.assertTrue(first.restarted)
+        self.assertEqual(first.position_sec, 0.0)
+        self.assertEqual(backend._last_positions[bus_name], 0.0)
+
+        # 3. Stale GetAll(179s) completes -> must be discarded without reverting _last_positions
+        release_get_all.set()
+        await asyncio.wait_for(refresh_task, timeout=1.0)
+        self.assertEqual(backend._last_positions[bus_name], 0.0)
+        self.assertTrue(queue.empty())
+
+        # 4. Next normal poll at 2.0s must NOT see a fake 179s -> 2s restart
+        props_iface.call_get_all = AsyncMock(return_value=make_props(2.0))
+        await backend._refresh_player(bus_name)
+        self.assertTrue(queue.empty())
+        self.assertEqual(backend._last_positions[bus_name], 2.0)
 
 
 if __name__ == "__main__":

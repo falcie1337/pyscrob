@@ -25,6 +25,9 @@ dependencies = [
     "pylast>=7.3.0",
     "dbus-fast>=5.2.0; sys_platform == 'linux'",
 ]
+
+[project.optional-dependencies]
+config = ["tomlkit>=0.13.0"]
 authors = [
     {name = "Pedro Emanuel", email = "phatano666@gmail.com"}
 ]

@@ -1,7 +1,7 @@
 import unittest
 
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, Track
-from pyscrob.tracker import ScrobbleTracker
+from pyscrob.tracker import ScrobbleRules, ScrobbleTracker, scrobble_threshold
 
 
 class FakeClock:
@@ -266,6 +266,140 @@ class TestScrobbleTracker(unittest.TestCase):
         assert session is not None
         self.assertEqual(session.track.artist, "Jun Senoue")
         self.assertEqual(session.track.album_artist, "Various Artists")
+
+    def test_custom_scrobble_rules_control_min_duration_percent_and_cap(self) -> None:
+        rules = ScrobbleRules(
+            min_track_duration_sec=60.0,
+            threshold_percent=75.0,
+            max_threshold_sec=180.0,
+        )
+        self.assertIsNone(scrobble_threshold(59.0, rules))
+        self.assertEqual(scrobble_threshold(100.0, rules), 75.0)
+        self.assertEqual(scrobble_threshold(400.0, rules), 180.0)
+
+        tracker = ScrobbleTracker(clock=self.clock, wall_clock=lambda: 1700000000, rules=rules)
+        short_song = Track(artist="A", title="Short", duration_sec=45.0)
+        tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, short_song))
+        self.clock.advance(45.0)
+        self.assertEqual(tracker.check_scrobbles(), [])
+
+        medium_song = Track(artist="A", title="Medium", duration_sec=100.0)
+        tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, medium_song))
+        self.clock.advance(74.0)
+        self.assertEqual(tracker.check_scrobbles(), [])
+        self.clock.advance(1.0)
+        self.assertEqual(len(tracker.check_scrobbles()), 1)
+
+    def test_repeat_track_resets_session_before_and_after_scrobble(self) -> None:
+        song = Track(artist="Crush 40", title="Open Your Heart", duration_sec=200.0)
+        wall_time = [1700000000]
+        transform_calls = 0
+
+        def counting_transform(track: Track) -> Track:
+            nonlocal transform_calls
+            transform_calls += 1
+            return Track(
+                artist=track.artist,
+                title=f"{track.title} (clean)",
+                album=track.album,
+                album_artist=track.album_artist,
+                duration_sec=track.duration_sec,
+                source_track_id=track.source_track_id,
+            )
+
+        tracker = ScrobbleTracker(
+            transform=counting_transform,
+            clock=self.clock,
+            wall_clock=lambda: wall_time[0],
+        )
+
+        # Initial start
+        start = tracker.handle_snapshot(self._snap(PlaybackStatus.PLAYING, song))
+        self.assertIsNotNone(start.now_playing)
+        assert start.now_playing is not None
+        self.assertEqual(start.now_playing.title, "Open Your Heart (clean)")
+        self.assertEqual(transform_calls, 1)
+
+        # Restart after 20s (before 100s threshold):
+        # discards previous session without scrobbling, starts fresh session, reapplies transform,
+        # updates started_at, and emits a new Now Playing
+        self.clock.advance(20.0)
+        wall_time[0] = 1700000020
+        early = tracker.handle_snapshot(
+            PlayerSnapshot(
+                player_name="firefox",
+                source_id="org.mpris.MediaPlayer2.firefox",
+                status=PlaybackStatus.PLAYING,
+                track=song,
+                position_sec=0.0,
+                restarted=True,
+            )
+        )
+        self.assertEqual(early.scrobbles, [])
+        self.assertIsNotNone(early.now_playing)
+        assert early.now_playing is not None
+        self.assertEqual(early.now_playing.title, "Open Your Heart (clean)")
+        self.assertEqual(transform_calls, 2)
+
+        # Elapsed timer was reset to 0: advancing 80s (20+80=100) must NOT scrobble yet
+        self.clock.advance(80.0)
+        self.assertEqual(tracker.check_scrobbles(), [])
+
+        # Advancing remaining 20s reaches full 100s threshold on the new session -> play #1 scrobbles
+        self.clock.advance(20.0)
+        first = tracker.check_scrobbles()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0].timestamp, 1700000020)
+        self.assertEqual(first[0].track.title, "Open Your Heart (clean)")
+
+        # Song finishes and loops back to start -> starts fresh play #2 with new Now Playing
+        self.clock.advance(100.0)
+        wall_time[0] = 1700000220
+        loop = tracker.handle_snapshot(
+            PlayerSnapshot(
+                player_name="firefox",
+                source_id="org.mpris.MediaPlayer2.firefox",
+                status=PlaybackStatus.PLAYING,
+                track=song,
+                position_sec=1.0,
+                restarted=True,
+            )
+        )
+        self.assertIsNotNone(loop.now_playing)
+        self.assertEqual(loop.scrobbles, [])
+        self.assertEqual(transform_calls, 3)
+
+        # Play #2 crosses threshold -> scrobbles a second time cleanly with updated timestamp
+        self.clock.advance(99.0)
+        self.assertEqual(tracker.check_scrobbles(), [])
+        self.clock.advance(1.0)
+        second = tracker.check_scrobbles()
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0].timestamp, 1700000220)
+
+        # Looping right after crossing threshold (before check_scrobbles runs) flushes play #3 & starts #4
+        self.clock.advance(100.0)
+        wall_time[0] = 1700000420
+        tracker.handle_snapshot(
+            PlayerSnapshot(
+                "firefox", "org.mpris.MediaPlayer2.firefox", PlaybackStatus.PLAYING, song, 0.5, True
+            )
+        )
+        self.clock.advance(105.0)  # play #3 crossed threshold, check_scrobbles hasn't run yet
+        wall_time[0] = 1700000525
+        flush_and_loop = tracker.handle_snapshot(
+            PlayerSnapshot(
+                "firefox", "org.mpris.MediaPlayer2.firefox", PlaybackStatus.PLAYING, song, 0.5, True
+            )
+        )
+        self.assertEqual(len(flush_and_loop.scrobbles), 1)
+        self.assertEqual(flush_and_loop.scrobbles[0].timestamp, 1700000420)
+        self.assertIsNotNone(flush_and_loop.now_playing)
+        active = tracker.get_active_session()
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.started_at, 1700000525)
+        self.assertEqual(active.elapsed_sec, 0.0)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from pyscrob.backends import create_backend
 from pyscrob.backends.base import MediaBackend
+from pyscrob.config import ensure_default_config, load_config
 from pyscrob.ipc import IpcCommandError, IpcServer
 from pyscrob.models import (
     EditRule,
@@ -33,7 +34,13 @@ from pyscrob.scrobbler import (
     classify_scrobble_error,
 )
 from pyscrob.storage import Storage
-from pyscrob.tracker import ScrobbleTracker, TrackerResult, scrobble_threshold
+from pyscrob.tracker import (
+    DEFAULT_SCROBBLE_RULES,
+    ScrobbleRules,
+    ScrobbleTracker,
+    TrackerResult,
+    scrobble_threshold,
+)
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +92,7 @@ class DaemonConfig:
     now_playing_timeout_sec: float = DEFAULT_NOW_PLAYING_TIMEOUT_SEC
     allowed_players: set[str] | None = None
     ignored_players: set[str] | None = None
+    scrobbling: ScrobbleRules = DEFAULT_SCROBBLE_RULES
 
 
 def load_lastfm_credentials(storage: Storage) -> tuple[str, str, str]:
@@ -138,7 +146,8 @@ class ScrobbleDaemon:
         self._client = client
         self._config = config or DaemonConfig()
         self._tracker = tracker or ScrobbleTracker(
-            transform=lambda track: apply_saved_edit_rules(store, track)
+            transform=lambda track: apply_saved_edit_rules(store, track),
+            rules=self._config.scrobbling,
         )
         self._worker = worker or ScrobbleWorker(store, client)
         self._stop_event = asyncio.Event()
@@ -186,7 +195,7 @@ class ScrobbleDaemon:
                 "album_artist": session.track.album_artist,
                 "duration_sec": session.track.duration_sec,
                 "elapsed_sec": round(self._tracker.current_elapsed(session), 1),
-                "threshold_sec": scrobble_threshold(session.track.duration_sec),
+                "threshold_sec": scrobble_threshold(session.track.duration_sec, self._tracker.rules),
                 "scrobbled": session.scrobbled,
                 "skipped": session.skipped,
                 "loved": session.loved,
@@ -434,9 +443,27 @@ async def run_daemon(
     config: DaemonConfig | None = None,
     db_path: Path | str | None = None,
     runtime_path: Path | None = None,
+    cfg_path: Path | None = None,
 ) -> None:
     """Initialize all production components and run the background scrobbling daemon."""
-    cfg = config or DaemonConfig()
+    if config is None:
+        ensure_default_config(cfg_path)
+        app_cfg = load_config(cfg_path)
+        allowed_players, ignored_players = app_cfg.players.to_backend_filters()
+        cfg = DaemonConfig(
+            allowed_players=allowed_players,
+            ignored_players=ignored_players,
+            scrobbling=app_cfg.scrobbling,
+        )
+    else:
+        cfg = config
+
+    if cfg.allowed_players is not None and not cfg.allowed_players:
+        log.info(
+            "Whitelist mode is active with no allowed players yet. "
+            "Run 'pyscrob players' after playing media to enable players."
+        )
+
     with Storage(db_path) as storage:
         api_key, api_secret, session_key = load_lastfm_credentials(storage)
         client = LastFmClient(api_key, api_secret, session_key)
@@ -445,6 +472,7 @@ async def run_daemon(
             queue=queue,
             allowed_players=cfg.allowed_players,
             ignored_players=cfg.ignored_players,
+            on_player_seen=storage.record_seen_player,
         )
         daemon = ScrobbleDaemon(
             backend=backend,

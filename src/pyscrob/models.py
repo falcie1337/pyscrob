@@ -112,6 +112,7 @@ class PlayerSnapshot:
     status: PlaybackStatus
     track: Track | None = None
     position_sec: float = 0.0
+    restarted: bool = False  # True when playback looped/restarted to the beginning of the same track
 
 
 @dataclass(slots=True)

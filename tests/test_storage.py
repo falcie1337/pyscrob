@@ -76,6 +76,15 @@ class TestStorage(unittest.TestCase):
         self.db.set_kv("session_key", "abc123")
         self.assertEqual(self.db.get_kv("session_key"), "abc123")
 
+    def test_seen_players_records_deduplicates_and_normalizes(self) -> None:
+        self.assertEqual(self.db.get_seen_players(), [])
+        self.db.record_seen_player("  Spotify_Player ")
+        self.db.record_seen_player("firefox")
+        self.db.record_seen_player("SPOTIFY_PLAYER")
+        self.db.record_seen_player("   ")
+        self.assertEqual(set(self.db.get_seen_players()), {"spotify_player", "firefox"})
+        self.assertEqual(len(self.db.get_seen_players()), 2)
+
     def test_mark_permanently_failed_removes_from_pending_queue(self) -> None:
         rec = ScrobbleRecord(
             track=Track(artist="Deftones", title="Bad Payload", duration_sec=200.0),

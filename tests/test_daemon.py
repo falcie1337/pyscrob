@@ -19,7 +19,7 @@ from pyscrob.daemon import (
 from pyscrob.ipc import IpcCommandError, IpcServer, send_ipc_command
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, ScrobbleRecord, SettingKey, Track
 from pyscrob.storage import Storage
-from pyscrob.tracker import ScrobbleTracker
+from pyscrob.tracker import ScrobbleRules, ScrobbleTracker
 
 
 class FakeClock:
@@ -413,6 +413,27 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(stopped["stopping"])
             await asyncio.wait_for(run_task, timeout=1.0)
             self.assertTrue(self.backend.stopped)
+
+    async def test_status_reports_custom_scrobble_rules_threshold(self) -> None:
+        client = FakeDaemonClient()
+        rules = ScrobbleRules(
+            min_track_duration_sec=45.0,
+            threshold_percent=60.0,
+            max_threshold_sec=120.0,
+        )
+        tracker = ScrobbleTracker(clock=self.clock, wall_clock=lambda: 1700000000, rules=rules)
+        daemon = ScrobbleDaemon(
+            backend=self.backend,
+            queue=self.queue,
+            store=self.db,
+            client=client,
+            tracker=tracker,
+            config=DaemonConfig(tick_interval_sec=0.01, scrobbling=rules),
+        )
+        song = Track(artist="Tool", title="Lateralus", duration_sec=500.0)
+        daemon.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, song))
+        status = await daemon.handle_command("status", {})
+        self.assertEqual(status["active"]["threshold_sec"], 120.0)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pylast
 
 from pyscrob import cli
+from pyscrob.config import AppConfig, ConfigWriteUnavailableError, PlayerMode, PlayersConfig
 from pyscrob.ipc import DaemonNotRunningError
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, SettingKey, Track
 from pyscrob.storage import Storage
@@ -48,6 +49,8 @@ class TestCli(unittest.TestCase):
             ("edit", cli.edit_cmd),
             ("love", cli.love_cmd),
             ("stop", cli.stop_cmd),
+            ("players", cli.players_cmd),
+            ("config", cli.config_cmd),
             ("watch", cli.watch_cmd),
         ):
             with self.subTest(command=cmd):
@@ -347,6 +350,8 @@ class TestCli(unittest.TestCase):
 
             with (
                 patch("pyscrob.cli._is_daemon_running", return_value=False),
+                patch("pyscrob.cli.ensure_default_config", return_value=(data_path / "config.toml", True)),
+                patch("pyscrob.cli.load_config", return_value=AppConfig()),
                 patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
                 patch("pyscrob.backends.create_backend", return_value=MagicMock()),
                 patch("pyscrob.cli.data_dir", return_value=data_path),
@@ -361,6 +366,7 @@ class TestCli(unittest.TestCase):
             self.assertEqual(spawned_cmd[-4:], ["pyscrob.cli", "-v", "start", "--foreground"])
             self.assertIn("PID 4242", stdout.getvalue())
             self.assertIn("daemon.log", stdout.getvalue())
+            self.assertIn("Whitelist mode is active", stdout.getvalue())
             self.assertTrue((data_path / "daemon.log").exists())
 
     def test_start_cmd_background_rejects_already_running_and_early_exit(self) -> None:
@@ -390,6 +396,8 @@ class TestCli(unittest.TestCase):
             stderr = io.StringIO()
             with (
                 patch("pyscrob.cli._is_daemon_running", return_value=False),
+                patch("pyscrob.cli.ensure_default_config", return_value=(data_path / "config.toml", False)),
+                patch("pyscrob.cli.load_config", return_value=AppConfig()),
                 patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
                 patch("pyscrob.backends.create_backend", return_value=MagicMock()),
                 patch("pyscrob.cli.data_dir", return_value=data_path),
@@ -400,6 +408,56 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(cli.start_cmd(args), 1)
             self.assertIn("failed to start", stderr.getvalue())
             self.assertIn("daemon.log", stderr.getvalue())
+
+    def test_players_and_config_cli_commands(self) -> None:
+        parser = cli.build_parser()
+
+        # players list merges seen players with config whitelist status
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "pyscrob.db"
+            with Storage(db_path) as db:
+                db.record_seen_player("spotify_player")
+                db.record_seen_player("firefox")
+
+            cfg = AppConfig(players=PlayersConfig(mode=PlayerMode.WHITELIST, allowed=("spotify_player",)))
+            stdout = io.StringIO()
+            with (
+                patch("pyscrob.cli.load_config", return_value=cfg),
+                patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(cli.players_cmd(parser.parse_args(["players"])), 0)
+
+            out = stdout.getvalue()
+            self.assertIn("Player mode: whitelist", out)
+            self.assertIn("[x] spotify_player (allowed, seen)", out)
+            self.assertIn("[ ] firefox (not allowed, seen)", out)
+
+        # config init + show work without tomlkit; config set surfaces helpful error when missing
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.toml"
+            stdout = io.StringIO()
+            with (
+                patch("pyscrob.cli.config_path", return_value=cfg_file),
+                patch("pyscrob.cli.ensure_default_config", return_value=(cfg_file, True)),
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(cli.config_cmd(parser.parse_args(["config", "init"])), 0)
+            self.assertIn("Created default config", stdout.getvalue())
+
+            stderr = io.StringIO()
+            with (
+                patch(
+                    "pyscrob.cli.set_config_value",
+                    side_effect=ConfigWriteUnavailableError("install pyscrob[config]"),
+                ),
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(
+                    cli.config_cmd(parser.parse_args(["config", "set", "scrobbling.threshold_percent", "60"])),
+                    1,
+                )
+            self.assertIn("pyscrob[config]", stderr.getvalue())
 
     def test_main_handles_keyboard_interrupt_cleanly(self) -> None:
         stdout = io.StringIO()

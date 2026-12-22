@@ -16,18 +16,34 @@ from pyscrob.models import (
 log = logging.getLogger(__name__)
 
 MIN_TRACK_DURATION_SEC = 30.0
+DEFAULT_THRESHOLD_PERCENT = 50.0
 MAX_SCROBBLE_THRESHOLD_SEC = 240.0  # Last.fm: 50% of track OR 4 minutes, whichever is first
+
+
+@dataclass(frozen=True, slots=True)
+class ScrobbleRules:
+    """Configurable timing thresholds controlling when a track becomes scrobbleable."""
+
+    min_track_duration_sec: float = MIN_TRACK_DURATION_SEC
+    threshold_percent: float = DEFAULT_THRESHOLD_PERCENT
+    max_threshold_sec: float = MAX_SCROBBLE_THRESHOLD_SEC
+
+
+DEFAULT_SCROBBLE_RULES = ScrobbleRules()
 
 
 def _default_wall_clock() -> int:
     return int(time.time())
 
 
-def scrobble_threshold(duration_sec: float) -> float | None:
+def scrobble_threshold(
+    duration_sec: float,
+    rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
+) -> float | None:
     """Return seconds of playback needed to scrobble, or None if track is too short."""
-    if duration_sec < MIN_TRACK_DURATION_SEC:
+    if duration_sec < rules.min_track_duration_sec:
         return None
-    return min(duration_sec * 0.5, MAX_SCROBBLE_THRESHOLD_SEC)
+    return min(duration_sec * (rules.threshold_percent / 100.0), rules.max_threshold_sec)
 
 
 @dataclass(slots=True)
@@ -61,17 +77,25 @@ class PlaySession:
         if self.resumed_at is None:
             self.resumed_at = now
 
-    def is_ready_to_scrobble(self, now: float) -> bool:
+    def is_ready_to_scrobble(
+        self,
+        now: float,
+        rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
+    ) -> bool:
         if self.scrobbled or self.skipped:
             return False
-        threshold = scrobble_threshold(self.track.duration_sec)
+        threshold = scrobble_threshold(self.track.duration_sec, rules)
         if threshold is None:
             return False
         return self.current_elapsed(now) >= threshold
 
-    def try_scrobble(self, now: float) -> ScrobbleRecord | None:
+    def try_scrobble(
+        self,
+        now: float,
+        rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
+    ) -> ScrobbleRecord | None:
         """Emit a ScrobbleRecord once if the threshold has been reached."""
-        if not self.is_ready_to_scrobble(now):
+        if not self.is_ready_to_scrobble(now, rules):
             return None
         self.scrobbled = True
         record = ScrobbleRecord(
@@ -82,10 +106,14 @@ class PlaySession:
         log.info("Queued scrobble: %s - %s", record.track.artist, record.track.title)
         return record
 
-    def finalize(self, now: float) -> ScrobbleRecord | None:
+    def finalize(
+        self,
+        now: float,
+        rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
+    ) -> ScrobbleRecord | None:
         """Pause the session timer and emit a final scrobble if ready."""
         self.pause_timer(now)
-        return self.try_scrobble(now)
+        return self.try_scrobble(now, rules)
 
     def mark_skipped(self) -> None:
         self.skipped = True
@@ -125,12 +153,18 @@ class ScrobbleTracker:
         transform: Callable[[Track], Track | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], int] = _default_wall_clock,
+        rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
     ) -> None:
         self._transform = transform
         self._clock = clock
         self._wall_clock = wall_clock
+        self._rules = rules
         self._sessions: dict[str, PlaySession] = {}
         self._seq: int = 0
+
+    @property
+    def rules(self) -> ScrobbleRules:
+        return self._rules
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -157,7 +191,7 @@ class ScrobbleTracker:
         return [
             record
             for session in self._sessions.values()
-            if (record := session.try_scrobble(now)) is not None
+            if (record := session.try_scrobble(now, self._rules)) is not None
         ]
 
     def current_elapsed(self, session: PlaySession) -> float:
@@ -203,7 +237,7 @@ class ScrobbleTracker:
     ) -> None:
         if existing is None:
             return
-        if (record := existing.finalize(now)) is not None:
+        if (record := existing.finalize(now, self._rules)) is not None:
             result.scrobbles.append(record)
         del self._sessions[source_id]
 
@@ -214,6 +248,10 @@ class ScrobbleTracker:
         now: float,
         result: TrackerResult,
     ) -> None:
+        if snapshot.restarted and snapshot.status == PlaybackStatus.PLAYING:
+            self._handle_new_track(session, snapshot, session.raw_track, now, result)
+            return
+
         old_status = session.status
         session.status = snapshot.status
         if snapshot.status != old_status:
@@ -226,7 +264,7 @@ class ScrobbleTracker:
                 result,
                 emit_now_playing=(old_status != PlaybackStatus.PLAYING),
             )
-        elif (record := session.finalize(now)) is not None:
+        elif (record := session.finalize(now, self._rules)) is not None:
             result.scrobbles.append(record)
 
     def _handle_new_track(
@@ -237,7 +275,7 @@ class ScrobbleTracker:
         now: float,
         result: TrackerResult,
     ) -> None:
-        if existing is not None and (record := existing.finalize(now)) is not None:
+        if existing is not None and (record := existing.finalize(now, self._rules)) is not None:
             result.scrobbles.append(record)
 
         cleaned = self._apply_transform(track)

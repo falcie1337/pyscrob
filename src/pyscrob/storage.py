@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS kv_store (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS seen_players (
+    player_name  TEXT    PRIMARY KEY,
+    last_seen_at INTEGER NOT NULL
+);
 """
 
 
@@ -325,3 +330,27 @@ class Storage:
                 "INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    # --- Discovered Media Players ---
+
+    def record_seen_player(self, player_name: str) -> None:
+        """Record a recognized media player name so users can whitelist/ignore it via CLI."""
+        normalized = player_name.strip().lower()
+        if not normalized:
+            return
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO seen_players (player_name, last_seen_at)
+                VALUES (?, ?)
+                ON CONFLICT(player_name) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (normalized, int(time.time())),
+            )
+
+    def get_seen_players(self) -> list[str]:
+        """Return recognized media player names ordered by most recently seen."""
+        rows = self._conn.execute(
+            "SELECT player_name FROM seen_players ORDER BY last_seen_at DESC, player_name ASC"
+        ).fetchall()
+        return [row["player_name"] for row in rows]
