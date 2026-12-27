@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pyscrob.config import (
+    SETTABLE_KEYS,
     AppConfig,
     ConfigError,
     PlayerMode,
@@ -498,10 +499,27 @@ def watch_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def _normalize_help_argv(argv: Sequence[str]) -> list[str]:
+    """Allow `-h`/`--help` before subcommands (e.g. `pyscrob -h config` -> `pyscrob config -h`)."""
+    args = list(argv)
+    end = args.index("--") if "--" in args else len(args)
+    help_indices = {i for i in range(end) if args[i] in ("-h", "--help")}
+    if not help_indices:
+        return args
+    filtered = [arg for i, arg in enumerate(args[:end]) if i not in help_indices]
+    return [*filtered, "-h", *args[end:]]
+
+
 def build_parser() -> argparse.ArgumentParser:
+    fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="pyscrob",
-        description="A lightweight cross-platform Last.fm CLI scrobbler tool.",
+        description="A lightweight cross-platform Last.fm CLI scrobbler.",
+        epilog=(
+            "Tip: Run `pyscrob -h <command>` or `pyscrob <command> -h` for detailed help and examples.\n"
+            "     Examples: pyscrob -h config, pyscrob -h players, pyscrob -h edit"
+        ),
+        formatter_class=fmt,
     )
     parser.add_argument(
         "-v",
@@ -523,12 +541,35 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     auth = subparsers.add_parser(
-        "auth", parents=[verbose_parent], help="authenticate with Last.fm"
+        "auth",
+        parents=[verbose_parent],
+        help="authenticate with Last.fm",
+        description=(
+            "Authorize pyscrob with your Last.fm account and save the permanent session key\n"
+            "in pyscrob.db. Reads PYSCROB_API_KEY and PYSCROB_API_SECRET from the environment,\n"
+            "reuses stored credentials, or prompts interactively.\n\n"
+            "If the daemon is already running, restart it (`pyscrob stop && pyscrob start`)\n"
+            "after re-authenticating."
+        ),
+        formatter_class=fmt,
     )
     auth.set_defaults(func=auth_cmd)
 
     start = subparsers.add_parser(
-        "start", parents=[verbose_parent], help="start the background scrobbling daemon"
+        "start",
+        parents=[verbose_parent],
+        help="start the background scrobbling daemon",
+        description=(
+            "Start the scrobbling daemon. By default, detaches into the background and writes\n"
+            "logs to `daemon.log` in the data directory. Generates a default `config.toml`\n"
+            "automatically if one does not exist yet."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  pyscrob start           # run detached in the background\n"
+            "  pyscrob start -f -v     # run in foreground with debug logging"
+        ),
+        formatter_class=fmt,
     )
     start.add_argument(
         "-f",
@@ -539,17 +580,45 @@ def build_parser() -> argparse.ArgumentParser:
     start.set_defaults(func=start_cmd)
 
     status = subparsers.add_parser(
-        "status", parents=[verbose_parent], help="show current playback and daemon status"
+        "status",
+        parents=[verbose_parent],
+        help="show current playback and daemon status",
+        description=(
+            "Query the running daemon via local IPC and display the active player, current\n"
+            "track, scrobble threshold progress, Last.fm loved state, and local queue counts."
+        ),
+        formatter_class=fmt,
     )
     status.set_defaults(func=status_cmd)
 
     skip = subparsers.add_parser(
-        "skip", parents=[verbose_parent], help="skip scrobbling the currently playing track"
+        "skip",
+        parents=[verbose_parent],
+        help="skip scrobbling the currently playing track",
+        description=(
+            "Suppress scrobbling for the currently active track. Only affects the current\n"
+            "playback session."
+        ),
+        formatter_class=fmt,
     )
     skip.set_defaults(func=skip_cmd)
 
     edit = subparsers.add_parser(
-        "edit", parents=[verbose_parent], help="edit metadata for the currently playing track"
+        "edit",
+        parents=[verbose_parent],
+        help="edit metadata for the currently playing track",
+        description=(
+            "Live-edit metadata for the currently playing track and update Now Playing.\n"
+            "Flags can be combined in a single command. Changing --artist also updates\n"
+            "--album-artist unless -B/--album-artist is explicitly provided.\n"
+            "Pass -s/--save to persist a case-insensitive rewrite rule for future plays."
+        ),
+        epilog=(
+            "Examples:\n"
+            '  pyscrob edit -a "Deftones" -t "Change (In the House of Flies)" -A "White Pony" -s\n'
+            '  pyscrob edit -a "Crush 40" -B "SEGA SOUND TEAM"'
+        ),
+        formatter_class=fmt,
     )
     edit.add_argument("-a", "--artist", help="override track artist")
     edit.add_argument("-t", "--title", help="override track title")
@@ -571,11 +640,23 @@ def build_parser() -> argparse.ArgumentParser:
         "love",
         parents=[verbose_parent],
         help="love or unlove the currently playing track on Last.fm",
+        description=(
+            "Toggle the loved state of the currently playing track on Last.fm\n"
+            "(loves it if unloved, unloves it if already loved)."
+        ),
+        formatter_class=fmt,
     )
     love.set_defaults(func=love_cmd)
 
     stop = subparsers.add_parser(
-        "stop", parents=[verbose_parent], help="stop the running background daemon"
+        "stop",
+        parents=[verbose_parent],
+        help="stop the running background daemon",
+        description=(
+            "Gracefully stop the running background daemon and flush any track that has\n"
+            "already crossed the scrobble threshold."
+        ),
+        formatter_class=fmt,
     )
     stop.set_defaults(func=stop_cmd)
 
@@ -583,46 +664,137 @@ def build_parser() -> argparse.ArgumentParser:
         "players",
         parents=[verbose_parent],
         help="list detected media players and manage whitelist/blacklist",
+        description=(
+            "Inspect media players discovered by pyscrob and control which ones are tracked.\n"
+            "Running `pyscrob players` with no subcommand defaults to `list`.\n\n"
+            "Modes:\n"
+            "  whitelist (default)  Only scrobble players explicitly added with `allow`.\n"
+            "  blacklist            Scrobble all players except those added with `ignore`.\n\n"
+            "Modifying lists via CLI requires optional `pyscrob[config]` (`tomlkit`);\n"
+            "restart the daemon afterward to apply changes."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  pyscrob players\n"
+            "  pyscrob players allow spotify_player\n"
+            "  pyscrob players mode blacklist\n"
+            "  pyscrob players ignore firefox"
+        ),
+        formatter_class=fmt,
     )
     players.set_defaults(func=players_cmd, players_action="list")
     players_sub = players.add_subparsers(dest="players_action")
 
-    players_sub.add_parser("list", parents=[verbose_parent], help="list detected and configured players")
+    players_sub.add_parser(
+        "list",
+        parents=[verbose_parent],
+        help="list detected and configured players",
+        description="List all players seen by pyscrob or configured in config.toml and their status.",
+        formatter_class=fmt,
+    )
     players_mode = players_sub.add_parser(
-        "mode", parents=[verbose_parent], help="set filtering mode (whitelist or blacklist)"
+        "mode",
+        parents=[verbose_parent],
+        help="set filtering mode (whitelist or blacklist)",
+        description="Switch player filtering between `whitelist` (opt-in) and `blacklist` (opt-out).",
+        formatter_class=fmt,
     )
     players_mode.add_argument("mode", choices=["whitelist", "blacklist"])
-    for action_name, help_text in (
-        ("allow", "add a player to the whitelist"),
-        ("disallow", "remove a player from the whitelist"),
-        ("ignore", "add a player to the blacklist"),
-        ("unignore", "remove a player from the blacklist"),
+    for action_name, help_text, desc_text in (
+        ("allow", "add a player to the whitelist", "Allow a media player to be scrobbled in whitelist mode."),
+        ("disallow", "remove a player from the whitelist", "Remove a media player from the whitelist."),
+        ("ignore", "add a player to the blacklist", "Ignore a media player in blacklist mode."),
+        ("unignore", "remove a player from the blacklist", "Remove a media player from the blacklist."),
     ):
-        sub = players_sub.add_parser(action_name, parents=[verbose_parent], help=help_text)
+        sub = players_sub.add_parser(
+            action_name,
+            parents=[verbose_parent],
+            help=help_text,
+            description=desc_text,
+            formatter_class=fmt,
+        )
         sub.add_argument("player", help="player name (as shown by 'pyscrob players')")
 
+    settable_keys_block = "\n".join(f"  {key}" for key in SETTABLE_KEYS)
     config = subparsers.add_parser(
         "config",
         parents=[verbose_parent],
         help="inspect, initialize, or edit config.toml settings",
+        description=(
+            "Inspect, create, or update declarative settings in `config.toml`.\n"
+            "Running `pyscrob config` with no subcommand defaults to `show`.\n\n"
+            "Sections in config.toml:\n"
+            "  [players]     Whitelist/blacklist mode and allowed/ignored player lists.\n"
+            "  [scrobbling]  Minimum track length, play percentage, and max delay cap.\n"
+            "  [cleaning]    first_artist_only, YouTube parsing, and trailing tag filters.\n\n"
+            "Editing via `config set` requires optional `pyscrob[config]` (`tomlkit`),\n"
+            "or you can edit the file directly in any text editor."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  pyscrob config\n"
+            "  pyscrob config path\n"
+            "  pyscrob config init\n"
+            "  pyscrob config set cleaning.first_artist_only true\n"
+            "  pyscrob config set scrobbling.threshold_percent 60\n\n"
+            f"Settable keys:\n{settable_keys_block}"
+        ),
+        formatter_class=fmt,
     )
     config.set_defaults(func=config_cmd, config_action="show")
     config_sub = config.add_subparsers(dest="config_action")
-    config_sub.add_parser("show", parents=[verbose_parent], help="show effective settings")
-    config_sub.add_parser("path", parents=[verbose_parent], help="print path to config.toml")
     config_sub.add_parser(
-        "init", parents=[verbose_parent], help="create a starter config.toml if missing"
+        "show",
+        parents=[verbose_parent],
+        help="show effective settings",
+        description="Print the config.toml path and all effective settings currently loaded.",
+        formatter_class=fmt,
+    )
+    config_sub.add_parser(
+        "path",
+        parents=[verbose_parent],
+        help="print path to config.toml",
+        description="Print the resolved platform-specific path to config.toml.",
+        formatter_class=fmt,
+    )
+    config_sub.add_parser(
+        "init",
+        parents=[verbose_parent],
+        help="create a starter config.toml if missing",
+        description="Write a commented default config.toml if one does not already exist.",
+        formatter_class=fmt,
     )
     config_set = config_sub.add_parser(
         "set",
         parents=[verbose_parent],
         help="update a setting in config.toml (requires pyscrob[config])",
+        description=(
+            "Update a single scalar setting in config.toml and validate the result.\n"
+            "Boolean keys accept true/false, yes/no, on/off, or 1/0.\n"
+            "Restart the daemon afterward to apply changes."
+        ),
+        epilog=(
+            f"Supported keys:\n{settable_keys_block}\n\n"
+            "Examples:\n"
+            "  pyscrob config set cleaning.first_artist_only true\n"
+            "  pyscrob config set cleaning.strip_edition false\n"
+            "  pyscrob config set scrobbling.threshold_percent 60"
+        ),
+        formatter_class=fmt,
     )
-    config_set.add_argument("key", help="setting key (e.g. scrobbling.threshold_percent)")
+    config_set.add_argument("key", help="setting key (e.g. cleaning.first_artist_only)")
     config_set.add_argument("value", help="new value")
 
     watch = subparsers.add_parser(
-        "watch", parents=[verbose_parent], help="debug: print live media player events to stdout"
+        "watch",
+        parents=[verbose_parent],
+        help="debug: print live media player events to stdout",
+        description=(
+            "Connect directly to the OS media backend and stream raw player snapshots to\n"
+            "stdout without scrobbling. Useful for debugging player metadata or discovering\n"
+            "player names for `pyscrob players allow`."
+        ),
+        formatter_class=fmt,
     )
     watch.set_defaults(func=watch_cmd)
 
@@ -631,7 +803,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(_normalize_help_argv(raw_argv))
     configure_logging(args.verbose)
     try:
         return int(args.func(args))

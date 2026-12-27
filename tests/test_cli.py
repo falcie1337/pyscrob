@@ -475,6 +475,31 @@ class TestCli(unittest.TestCase):
                 )
             self.assertIn("pyscrob[config]", stderr.getvalue())
 
+    def test_help_flag_works_before_and_between_subcommands(self) -> None:
+        self.assertEqual(cli._normalize_help_argv(["-h", "config"]), ["config", "-h"])
+        self.assertEqual(cli._normalize_help_argv(["--help", "config", "set"]), ["config", "set", "-h"])
+        self.assertEqual(cli._normalize_help_argv(["config", "-h", "set"]), ["config", "set", "-h"])
+        self.assertEqual(
+            cli._normalize_help_argv(["edit", "-t", "--", "-h"]),
+            ["edit", "-t", "--", "-h"],
+        )
+
+        for argv, expected_snippets in (
+            (["-h"], ["pyscrob -h <command>", "config", "players"]),
+            (["-h", "config"], ["usage: pyscrob config", "Sections in config.toml:", "cleaning.first_artist_only"]),
+            (["-h", "config", "set"], ["usage: pyscrob config set", "Supported keys:", "cleaning.first_artist_only"]),
+            (["config", "-h", "set"], ["usage: pyscrob config set", "Supported keys:"]),
+            (["-h", "players"], ["usage: pyscrob players", "whitelist (default)", "blacklist"]),
+        ):
+            with self.subTest(argv=argv):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout), self.assertRaises(SystemExit) as ctx:
+                    cli.main(argv)
+                self.assertEqual(ctx.exception.code, 0)
+                output = stdout.getvalue()
+                for snippet in expected_snippets:
+                    self.assertIn(snippet, output)
+
     def test_main_handles_keyboard_interrupt_cleanly(self) -> None:
         stdout = io.StringIO()
         with (
