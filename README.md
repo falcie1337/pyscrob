@@ -24,13 +24,13 @@ Currently, the full Linux scrobbling pipeline and local IPC controls are impleme
 - **Offline Queue:** SQLite-backed persistence and automatic retry mechanism.
 - **Last.fm Integration:** Interactive web authentication (`pyscrob auth`) and batch submission with exponential backoff.
 - **Metadata Editing:** Core support for live editing and persistent rewrite rules.
+- **Declarative Configuration (`config.toml`) & Cleaning (`processor.py`):** Player whitelist/blacklist mode (with discovered player history), custom scrobble timing rules, OS-level `first_artist_only` extraction (safe for comma-containing artists), YouTube / YouTube Music parsing, and opt-out trailing tag stripping (`- Remastered`, `- Single`, `- EP`, `(Deluxe Edition)`, `[Explicit]`, etc.).
 - **Scrobbling Daemon (`daemon.py`):** Launches detached in the background via `pyscrob start` (or foreground with `-f`), orchestrating player events, Now Playing updates, periodic threshold checks, offline queuing, and graceful shutdown.
 - **Local IPC & CLI Controls (`ipc.py`):** Unix domain socket (POSIX) / authenticated loopback TCP (Windows) transport powering `status` (including progress and Last.fm loved state), `skip`, `edit` (with `--album-artist` and `--save`), `love` (toggle love/unlove), and `stop`.
 - **Pluggable Media Backend Interface:** Common interface for OS-specific media listeners.
 
 ### Planned functionality
 
-- Declarative settings (`config.toml`) with player whitelist/blacklist and built-in metadata cleaning rules.
 - Optional Python scripting (`hooks.py`) for custom track transforms and scrobble hooks.
 - Windows and macOS media backends.
 
@@ -49,7 +49,9 @@ Install from PyPI using `pipx` (recommended for CLI tools) or `pip`:
 
 ```bash
 pipx install pyscrob
-# or
+# or with optional CLI config editing support (`tomlkit`)
+pipx install 'pyscrob[config]'
+# or with pip
 pip install pyscrob
 ```
 
@@ -88,6 +90,18 @@ pyscrob edit -a "Crush 40" -B "SEGA SOUND TEAM"  # separate track artist & album
 pyscrob love                                      # toggle loved status on Last.fm
 pyscrob stop
 
+# Manage detected media players and whitelist/blacklist filtering
+pyscrob players
+pyscrob players allow spotify_player
+pyscrob players mode blacklist
+
+# Inspect, initialize, or edit config.toml (editing via CLI requires pyscrob[config])
+pyscrob config
+pyscrob config path
+pyscrob config init
+pyscrob config set cleaning.first_artist_only true
+pyscrob config set scrobbling.threshold_percent 60
+
 # Stream live media player events to stdout (use -v/--verbose for debug logs)
 pyscrob watch
 pyscrob watch -v
@@ -110,6 +124,19 @@ pyscrob auth
 ```
 
 Once authorized in your browser, the API credentials and permanent session key are stored in the local SQLite database. If the daemon is already running when you re-authenticate, restart it (`pyscrob stop && pyscrob start`) so it picks up the new credentials and resumes submission.
+
+### Settings (`config.toml`)
+
+`pyscrob` reads declarative settings from `config.toml` under `paths.config_dir()` using Python's stdlib `tomllib`. Run `pyscrob config init` (or `pyscrob start`) to generate a commented starter file. Changes take effect after restarting the daemon (`pyscrob stop && pyscrob start`).
+
+- **`[players]`** — `mode` (`"whitelist"` default or `"blacklist"`), `allowed`, and `ignored`. Whitelist mode ignores unrecognized players by default while recording them in `seen_players` so you can enable them via `pyscrob players allow <name>`.
+- **`[scrobbling]`** — `min_track_duration_sec` (`30.0`), `threshold_percent` (`50.0`), and `max_threshold_sec` (`240.0`).
+- **`[cleaning]`** — opt-out metadata cleaning toggles:
+  - `first_artist_only` (`false`): keeps only the first credited artist when the OS/player supplies a multi-artist list (never splits on commas, so artists like `"Tyler, The Creator"` and `"Black Country, New Road"` remain intact).
+  - `parse_youtube` (`true`): strips `" - Topic"` and unambiguous video noise tags, and splits `"Artist - Title"` on YouTube/browser streams without album metadata.
+  - `strip_remastered` (`true`), `strip_release_type` (`true`), `strip_edition` (`true`), `strip_explicit` (`true`): strips matching trailing markers from titles and albums while guarding against emptying literal titles.
+
+Editing values through `pyscrob config set` or `pyscrob players allow|disallow|ignore|unignore` uses the optional `pyscrob[config]` extra (`tomlkit`); reading and editing `config.toml` manually require no extra dependencies.
 
 ### Data Storage
 
@@ -141,10 +168,11 @@ flowchart LR
 
 1. **Discovery & Capture (`backends/mpris.py`)** — Watches `org.freedesktop.DBus` for `NameOwnerChanged`, subscribes to `PropertiesChanged` (including `invalidated` properties) on `org.mpris.MediaPlayer2.Player`, and runs a lightweight reconciliation poll for players that drop signals. Raw D-Bus variants are unwrapped into normalized `PlayerSnapshot` objects and pushed onto an `asyncio.Queue`.
 2. **State & Threshold Tracking (`tracker.py`)** — `ScrobbleTracker` maintains a `PlaySession` per player source ID, applies metadata transforms or live edits, updates Now Playing on play transitions, and emits a `ScrobbleRecord` once effective elapsed time crosses the threshold.
-3. **Persistence (`storage.py`)** — Stores three tables in `pyscrob.db` under `paths.data_dir()`:
+3. **Persistence (`storage.py`)** — Stores four tables in `pyscrob.db` under `paths.data_dir()`:
    - `scrobbles`: offline retry queue (`pending`/`sent`/`failed`), attempt counts, error logs, and local play history/stats.
    - `edit_rules`: persisted case-insensitive metadata overrides (artist, title, album, album artist).
    - `kv_store`: Last.fm API credentials and session key.
+   - `seen_players`: media player names discovered by the backend with last-seen timestamps.
 
    On POSIX systems, newly created database files are restricted to owner-only permissions (`0600`).
 4. **Submission (`scrobbler.py`)** — `LastFmClient` wraps blocking `pylast` calls via `asyncio.to_thread`. `ScrobbleWorker` drains pending rows in batches of up to 50 with 3-way error classification: transient outages back off exponentially, auth failures pause submission while keeping plays queued offline, and permanently rejected payloads are marked `failed` so the queue stays unblocked.
@@ -161,20 +189,24 @@ src/pyscrob/
 │   ├── base.py       # MediaBackend protocol
 │   └── mpris.py      # Linux D-Bus MPRIS listener
 ├── cli.py            # CLI entry point and subcommands
+├── config.py         # TOML settings loader, validation, and optional tomlkit writer
 ├── daemon.py         # End-to-end scrobbling daemon orchestration
 ├── ipc.py            # Cross-platform local IPC server and client (Unix socket / TCP+token)
 ├── models.py         # Core data models (Track, PlayerSnapshot, ScrobbleRecord)
 ├── paths.py          # Cross-platform config, data, and runtime paths
+├── processor.py      # Metadata cleaning rules and TrackProcessor pipeline
 ├── scrobbler.py      # Last.fm client, auth flow, and batch worker
-├── storage.py        # SQLite storage, queue, edit rules, and KV store
+├── storage.py        # SQLite storage, queue, edit rules, seen players, and KV store
 └── tracker.py        # Playback session timing and scrobble state machine
 tests/
 ├── test_backends.py  # Platform-independent backend factory tests
 ├── test_cli.py       # CLI parser, formatting, auth, daemon, and IPC command tests
+├── test_config.py    # TOML loading, validation, and CLI mutation tests
 ├── test_daemon.py    # End-to-end ScrobbleDaemon orchestration tests
 ├── test_ipc.py       # Unix socket and TCP+token IPC transport tests
 ├── test_mpris.py     # Linux MPRIS parsing and backend lifecycle tests
 ├── test_paths.py     # Cross-platform path and permission tests
+├── test_processor.py # Metadata cleaning, YouTube parsing, and precedence tests
 ├── test_scrobbler.py # ScrobbleWorker batching, backoff, and error tests
 ├── test_storage.py   # SQLite queue, edit rules, stats, and KV tests
 └── test_tracker.py   # Playback timing and session state machine tests
@@ -190,7 +222,6 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-- Add declarative user settings (`config.toml`) with player whitelist/blacklist and built-in metadata cleaning rules.
 - Add optional Python scripting (`hooks.py`) for custom track transforms and scrobble hooks.
 - Add additional platform backends (e.g., Windows GSMTC / macOS) using the `MediaBackend` interface.
 

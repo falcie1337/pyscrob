@@ -9,6 +9,7 @@ from typing import Any
 from pyscrob.models import (
     ArtistPlayCount,
     EditRule,
+    QueueCounts,
     RecentScrobble,
     ScrobbleRecord,
     ScrobbleStats,
@@ -80,6 +81,7 @@ class Storage:
         self._conn.row_factory = sqlite3.Row
         if not is_memory:
             self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.executescript(SCHEMA)
         self._migrate_schema()
 
@@ -270,14 +272,22 @@ class Storage:
 
     # --- Local Stats (`pyscrob stats`) ---
 
-    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> ScrobbleStats:
-        """Return summary statistics from local scrobble history."""
+    def get_queue_counts(self) -> QueueCounts:
+        """Return lightweight pending and sent scrobble counts."""
         counts = {
             row["status"]: row["cnt"]
             for row in self._conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM scrobbles GROUP BY status"
             ).fetchall()
         }
+        return QueueCounts(
+            total_sent=counts.get(ScrobbleStatus.SENT, 0),
+            pending=counts.get(ScrobbleStatus.PENDING, 0),
+        )
+
+    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> ScrobbleStats:
+        """Return summary statistics from local scrobble history."""
+        counts = self.get_queue_counts()
 
         top_artists: list[ArtistPlayCount] = [
             ArtistPlayCount(artist=row["artist"], plays=row["plays"])
@@ -312,8 +322,8 @@ class Storage:
         ]
 
         return ScrobbleStats(
-            total_sent=counts.get(ScrobbleStatus.SENT, 0),
-            pending=counts.get(ScrobbleStatus.PENDING, 0),
+            total_sent=counts["total_sent"],
+            pending=counts["pending"],
             top_artists=top_artists,
             recent=recent,
         )

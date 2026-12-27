@@ -5,25 +5,24 @@ import contextlib
 import logging
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from pyscrob.backends import create_backend
 from pyscrob.backends.base import MediaBackend
 from pyscrob.config import ensure_default_config, load_config
 from pyscrob.ipc import IpcCommandError, IpcServer
 from pyscrob.models import (
-    EditRule,
     PlaybackStatus,
     PlayerSnapshot,
+    QueueCounts,
     ScrobbleRecord,
-    ScrobbleStats,
     SettingKey,
     Track,
-    apply_track_edit,
 )
+from pyscrob.processor import DEFAULT_CLEANING_RULES, CleaningRules, TrackProcessor
 from pyscrob.scrobbler import (
     HANDLED_SCROBBLE_ERRORS,
     FailureKind,
@@ -46,6 +45,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TICK_INTERVAL_SEC = 1.0
 DEFAULT_NOW_PLAYING_TIMEOUT_SEC = 10.0
+
+_T = TypeVar("_T")
 
 
 class DaemonConfigError(RuntimeError):
@@ -81,7 +82,7 @@ class DaemonStore(ScrobbleStore, Protocol):
         new_album_artist: str | None = None,
     ) -> None: ...
 
-    def get_stats(self, top_limit: int = 5, recent_limit: int = 5) -> ScrobbleStats: ...
+    def get_queue_counts(self) -> QueueCounts: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +91,10 @@ class DaemonConfig:
 
     tick_interval_sec: float = DEFAULT_TICK_INTERVAL_SEC
     now_playing_timeout_sec: float = DEFAULT_NOW_PLAYING_TIMEOUT_SEC
-    allowed_players: set[str] | None = None
-    ignored_players: set[str] | None = None
+    allowed_players: frozenset[str] | None = None
+    ignored_players: frozenset[str] | None = None
     scrobbling: ScrobbleRules = DEFAULT_SCROBBLE_RULES
+    cleaning: CleaningRules = DEFAULT_CLEANING_RULES
 
 
 def load_lastfm_credentials(storage: Storage) -> tuple[str, str, str]:
@@ -110,20 +112,6 @@ def load_lastfm_credentials(storage: Storage) -> tuple[str, str, str]:
             "Last.fm credentials or session key missing. Run 'pyscrob auth' first."
         )
     return api_key, api_secret, session_key
-
-
-def apply_saved_edit_rules(store: DaemonStore, track: Track) -> Track:
-    """Apply persisted case-insensitive metadata overrides from storage, if present."""
-    rule = store.find_edit_rule(track.artist, track.title)
-    if rule is None:
-        return track
-    return apply_track_edit(
-        track,
-        artist=rule["artist"],
-        title=rule["title"],
-        album=rule["album"],
-        album_artist=rule["album_artist"],
-    )
 
 
 class ScrobbleDaemon:
@@ -145,10 +133,17 @@ class ScrobbleDaemon:
         self._store = store
         self._client = client
         self._config = config or DaemonConfig()
-        self._tracker = tracker or ScrobbleTracker(
-            transform=lambda track: apply_saved_edit_rules(store, track),
-            rules=self._config.scrobbling,
-        )
+        if tracker is not None:
+            self._tracker = tracker
+        else:
+            processor = TrackProcessor(
+                cleaning=self._config.cleaning,
+                edit_lookup=store.find_edit_rule,
+            )
+            self._tracker = ScrobbleTracker(
+                transform=processor,
+                rules=self._config.scrobbling,
+            )
         self._worker = worker or ScrobbleWorker(store, client)
         self._stop_event = asyncio.Event()
         self._now_playing_task: asyncio.Task[None] | None = None
@@ -201,12 +196,12 @@ class ScrobbleDaemon:
                 "loved": session.loved,
             }
 
-        stats = self._store.get_stats(top_limit=0, recent_limit=0)
+        counts = self._store.get_queue_counts()
         return {
             "active": active,
             "stats": {
-                "total_sent": stats["total_sent"],
-                "pending": stats["pending"],
+                "total_sent": counts["total_sent"],
+                "pending": counts["pending"],
             },
             "auth_failed": self._worker.auth_failed,
         }
@@ -264,27 +259,23 @@ class ScrobbleDaemon:
             "saved": save,
         }
 
+    async def _with_api_timeout(self, coro: Awaitable[_T]) -> _T:
+        return await asyncio.wait_for(coro, timeout=self._config.now_playing_timeout_sec)
+
     async def _cmd_love(self) -> dict[str, Any]:
         session = self._tracker.get_active_session()
         if session is None:
             raise IpcCommandError("No active track to love.")
         try:
-            currently_loved = await asyncio.wait_for(
-                self._client.is_track_loved(session.track),
-                timeout=self._config.now_playing_timeout_sec,
+            currently_loved = await self._with_api_timeout(
+                self._client.is_track_loved(session.track)
             )
             if currently_loved:
-                await asyncio.wait_for(
-                    self._client.unlove_track(session.track),
-                    timeout=self._config.now_playing_timeout_sec,
-                )
+                await self._with_api_timeout(self._client.unlove_track(session.track))
                 session.loved = False
                 log.info("Unloved track on Last.fm: %s - %s", session.track.artist, session.track.title)
             else:
-                await asyncio.wait_for(
-                    self._client.love_track(session.track),
-                    timeout=self._config.now_playing_timeout_sec,
-                )
+                await self._with_api_timeout(self._client.love_track(session.track))
                 session.loved = True
                 log.info("Loved track on Last.fm: %s - %s", session.track.artist, session.track.title)
         except HANDLED_SCROBBLE_ERRORS as exc:
@@ -305,10 +296,7 @@ class ScrobbleDaemon:
 
     async def _refresh_loved_state(self, track: Track) -> None:
         try:
-            loved = await asyncio.wait_for(
-                self._client.is_track_loved(track),
-                timeout=self._config.now_playing_timeout_sec,
-            )
+            loved = await self._with_api_timeout(self._client.is_track_loved(track))
         except HANDLED_SCROBBLE_ERRORS as exc:
             log.debug("Could not check loved status (%s - %s): %s", track.artist, track.title, exc)
             return
@@ -319,10 +307,7 @@ class ScrobbleDaemon:
 
     async def _send_now_playing(self, track: Track) -> None:
         try:
-            await asyncio.wait_for(
-                self._client.update_now_playing(track),
-                timeout=self._config.now_playing_timeout_sec,
-            )
+            await self._with_api_timeout(self._client.update_now_playing(track))
             log.info("Now playing: %s - %s", track.artist, track.title)
         except HANDLED_SCROBBLE_ERRORS as exc:
             kind = classify_scrobble_error(exc)
@@ -454,6 +439,7 @@ async def run_daemon(
             allowed_players=allowed_players,
             ignored_players=ignored_players,
             scrobbling=app_cfg.scrobbling,
+            cleaning=app_cfg.cleaning,
         )
     else:
         cfg = config

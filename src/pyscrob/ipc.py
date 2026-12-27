@@ -63,20 +63,11 @@ async def _read_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     return parsed
 
 
-async def _is_unix_endpoint_alive(sock_path: Path) -> bool:
+async def _probe_endpoint(
+    open_coro: Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]],
+) -> bool:
     try:
-        _, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock_path)), timeout=1.0)
-    except (OSError, TimeoutError):
-        return False
-    writer.close()
-    with contextlib.suppress(OSError):
-        await writer.wait_closed()
-    return True
-
-
-async def _is_tcp_endpoint_alive(host: str, port: int) -> bool:
-    try:
-        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.0)
+        _, writer = await asyncio.wait_for(open_coro, timeout=1.0)
     except (OSError, TimeoutError):
         return False
     writer.close()
@@ -148,12 +139,11 @@ class IpcServer:
 
     async def _start_unix(self, sock_path: Path) -> None:
         if sock_path.exists():
-            if await _is_unix_endpoint_alive(sock_path):
+            if await _probe_endpoint(asyncio.open_unix_connection(str(sock_path))):
                 raise DaemonAlreadyRunningError(
                     f"pyscrob daemon is already running (socket: {sock_path})."
                 )
-            with contextlib.suppress(FileNotFoundError):
-                sock_path.unlink()
+            sock_path.unlink(missing_ok=True)
 
         self._server = await asyncio.start_unix_server(
             self._handle_connection,
@@ -171,12 +161,11 @@ class IpcServer:
             except IpcError:
                 pass
             else:
-                if await _is_tcp_endpoint_alive(host, port):
+                if await _probe_endpoint(asyncio.open_connection(host, port)):
                     raise DaemonAlreadyRunningError(
                         f"pyscrob daemon is already running (tcp://{host}:{port})."
                     )
-            with contextlib.suppress(FileNotFoundError):
-                meta_path.unlink()
+            meta_path.unlink(missing_ok=True)
 
         self._token = secrets.token_hex(32)
         self._server = await asyncio.start_server(
@@ -202,8 +191,7 @@ class IpcServer:
             self._server = None
 
         if self._endpoint_path is not None:
-            with contextlib.suppress(FileNotFoundError):
-                self._endpoint_path.unlink()
+            self._endpoint_path.unlink(missing_ok=True)
             self._endpoint_path = None
         self._token = None
 
@@ -266,14 +254,12 @@ async def send_ipc_command(
 
     if kind == "unix":
         sock_path = base_dir / SOCKET_FILENAME
-        if not sock_path.exists():
-            raise DaemonNotRunningError("pyscrob daemon is not running.")
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(sock_path)),
                 timeout=timeout,
             )
-        except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
+        except (OSError, TimeoutError) as exc:
             raise DaemonNotRunningError("pyscrob daemon is not running.") from exc
     else:
         meta_path = base_dir / TCP_META_FILENAME
@@ -284,7 +270,7 @@ async def send_ipc_command(
                 asyncio.open_connection(host, port),
                 timeout=timeout,
             )
-        except (ConnectionRefusedError, OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError) as exc:
             raise DaemonNotRunningError("pyscrob daemon is not running.") from exc
 
     try:
@@ -293,6 +279,8 @@ async def send_ipc_command(
         response = await asyncio.wait_for(_read_message(reader), timeout=timeout)
     except TimeoutError as exc:
         raise IpcError("Timed out waiting for daemon response.") from exc
+    except OSError as exc:
+        raise IpcError(f"Lost connection to daemon: {exc}") from exc
     finally:
         writer.close()
         with contextlib.suppress(OSError):

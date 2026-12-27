@@ -353,7 +353,7 @@ class TestCli(unittest.TestCase):
                 patch("pyscrob.cli.ensure_default_config", return_value=(data_path / "config.toml", True)),
                 patch("pyscrob.cli.load_config", return_value=AppConfig()),
                 patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
-                patch("pyscrob.backends.create_backend", return_value=MagicMock()),
+                patch("pyscrob.backends.ensure_platform_supported"),
                 patch("pyscrob.cli.data_dir", return_value=data_path),
                 patch("pyscrob.cli.subprocess.Popen", return_value=fake_proc) as mock_popen,
                 patch("pyscrob.cli._wait_for_daemon_ready", return_value=(True, None)),
@@ -399,7 +399,7 @@ class TestCli(unittest.TestCase):
                 patch("pyscrob.cli.ensure_default_config", return_value=(data_path / "config.toml", False)),
                 patch("pyscrob.cli.load_config", return_value=AppConfig()),
                 patch("pyscrob.storage.Storage", side_effect=lambda: Storage(db_path)),
-                patch("pyscrob.backends.create_backend", return_value=MagicMock()),
+                patch("pyscrob.backends.ensure_platform_supported"),
                 patch("pyscrob.cli.data_dir", return_value=data_path),
                 patch("pyscrob.cli.subprocess.Popen", return_value=fake_proc),
                 patch("pyscrob.cli._wait_for_daemon_ready", return_value=(False, 1)),
@@ -444,6 +444,22 @@ class TestCli(unittest.TestCase):
             ):
                 self.assertEqual(cli.config_cmd(parser.parse_args(["config", "init"])), 0)
             self.assertIn("Created default config", stdout.getvalue())
+
+            stdout = io.StringIO()
+            with (
+                patch("pyscrob.cli.config_path", return_value=cfg_file),
+                patch("pyscrob.cli.load_config", return_value=AppConfig()),
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(cli.config_cmd(parser.parse_args(["config", "show"])), 0)
+            show_out = stdout.getvalue()
+            self.assertIn("[cleaning]", show_out)
+            self.assertIn("first_artist_only  = false", show_out)
+            self.assertIn("parse_youtube      = true", show_out)
+            self.assertIn("strip_remastered   = true", show_out)
+            self.assertIn("strip_release_type = true", show_out)
+            self.assertIn("strip_edition      = true", show_out)
+            self.assertIn("strip_explicit     = true", show_out)
 
             stderr = io.StringIO()
             with (

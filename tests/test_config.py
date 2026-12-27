@@ -14,6 +14,7 @@ from pyscrob.config import (
     set_config_value,
     update_player_list,
 )
+from pyscrob.processor import CleaningRules
 
 
 class _FakeTomlkit:
@@ -53,6 +54,13 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.scrobbling.min_track_duration_sec, 30.0)
             self.assertEqual(cfg.scrobbling.threshold_percent, 50.0)
             self.assertEqual(cfg.scrobbling.max_threshold_sec, 240.0)
+            self.assertEqual(cfg.cleaning, CleaningRules())
+            self.assertFalse(cfg.cleaning.first_artist_only)
+            self.assertTrue(cfg.cleaning.parse_youtube)
+            self.assertTrue(cfg.cleaning.strip_remastered)
+            self.assertTrue(cfg.cleaning.strip_release_type)
+            self.assertTrue(cfg.cleaning.strip_edition)
+            self.assertTrue(cfg.cleaning.strip_explicit)
 
             created_path, created = ensure_default_config(path)
             self.assertEqual(created_path, path)
@@ -79,6 +87,14 @@ ignored = ["Firefox", "firefox", "Chromium"]
 min_track_duration_sec = 45
 threshold_percent = 75
 max_threshold_sec = 180
+
+[cleaning]
+first_artist_only = true
+parse_youtube = false
+strip_remastered = false
+strip_release_type = true
+strip_edition = false
+strip_explicit = true
 """,
                 encoding="utf-8",
             )
@@ -90,6 +106,17 @@ max_threshold_sec = 180
             self.assertEqual(cfg.scrobbling.min_track_duration_sec, 45.0)
             self.assertEqual(cfg.scrobbling.threshold_percent, 75.0)
             self.assertEqual(cfg.scrobbling.max_threshold_sec, 180.0)
+            self.assertEqual(
+                cfg.cleaning,
+                CleaningRules(
+                    first_artist_only=True,
+                    parse_youtube=False,
+                    strip_remastered=False,
+                    strip_release_type=True,
+                    strip_edition=False,
+                    strip_explicit=True,
+                ),
+            )
 
     def test_invalid_configs_raise_config_error(self) -> None:
         bad_payloads = [
@@ -100,6 +127,11 @@ max_threshold_sec = 180
             "[scrobbling]\nthreshold_percent = 120\n",
             "[scrobbling]\nthreshold_percent = true\n",
             "[scrobbling]\nmax_threshold_sec = 0\n",
+            '[cleaning]\nfirst_artist_only = "true"\n',
+            "[cleaning]\nparse_youtube = 1\n",
+            "[cleaning]\nstrip_remaster = false\n",
+            "[unknown]\nx = 1\n",
+            'cleaning = "bad"\n',
             "not valid toml = [",
         ]
         for idx, text in enumerate(bad_payloads):
@@ -146,6 +178,19 @@ max_threshold_sec = 180
                 with self.assertRaises(ConfigError):
                     set_config_value("scrobbling.threshold_percent", "150", path=path)
                 self.assertEqual(load_config(path).scrobbling.threshold_percent, 60.0)
+
+                cfg = set_config_value("cleaning.first_artist_only", "true", path=path)
+                self.assertTrue(cfg.cleaning.first_artist_only)
+                cfg = set_config_value("cleaning.first_artist_only", "off", path=path)
+                self.assertFalse(cfg.cleaning.first_artist_only)
+                cfg = set_config_value("cleaning.strip_remastered", "yes", path=path)
+                self.assertTrue(cfg.cleaning.strip_remastered)
+                cfg = set_config_value("cleaning.strip_explicit", "false", path=path)
+                self.assertFalse(cfg.cleaning.strip_explicit)
+
+                with self.assertRaises(ConfigError):
+                    set_config_value("cleaning.first_artist_only", "maybe", path=path)
+                self.assertFalse(load_config(path).cleaning.first_artist_only)
 
 
 if __name__ == "__main__":

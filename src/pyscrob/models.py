@@ -54,6 +54,13 @@ class RecentScrobble(TypedDict):
     timestamp: int
 
 
+class QueueCounts(TypedDict):
+    """Lightweight scrobble queue counters returned by Storage.get_queue_counts()."""
+
+    total_sent: int
+    pending: int
+
+
 class ScrobbleStats(TypedDict):
     """Summary statistics returned by Storage.get_stats()."""
 
@@ -73,6 +80,9 @@ class Track:
     album_artist: str = ""
     duration_sec: float = 0.0
     source_track_id: str = ""
+    artists: tuple[str, ...] = ()
+    album_artists: tuple[str, ...] = ()
+    url: str = ""
 
     @property
     def is_scrobbleable_metadata(self) -> bool:
@@ -94,12 +104,19 @@ def apply_track_edit(
         if album_artist is not None
         else (artist if artist is not None else track.album_artist)
     )
+    effective_artists = (artist,) if artist is not None else track.artists
+    if album_artist is not None or artist is not None:
+        effective_album_artists = (effective_album_artist,) if effective_album_artist else ()
+    else:
+        effective_album_artists = track.album_artists
     return replace(
         track,
         artist=artist if artist is not None else track.artist,
         title=title if title is not None else track.title,
         album=album if album is not None else track.album,
         album_artist=effective_album_artist,
+        artists=effective_artists,
+        album_artists=effective_album_artists,
     )
 
 
@@ -111,8 +128,8 @@ class PlayerSnapshot:
     source_id: str    # backend-specific unique player identifier
     status: PlaybackStatus
     track: Track | None = None
-    position_sec: float = 0.0
-    restarted: bool = False  # True when playback looped/restarted to the beginning of the same track
+    position_sec: float = 0.0  # playback position in seconds as of snapshot emission
+    restarted: bool = False    # True when playback looped/restarted to the beginning of the same track
 
 
 @dataclass(slots=True)

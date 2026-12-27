@@ -10,8 +10,9 @@ import sys
 import time
 import webbrowser
 from collections.abc import Sequence
+from dataclasses import fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pyscrob.config import (
     AppConfig,
@@ -23,7 +24,7 @@ from pyscrob.config import (
     set_config_value,
     update_player_list,
 )
-from pyscrob.ipc import DaemonNotRunningError, IpcError, send_ipc_command
+from pyscrob.ipc import IpcError, send_ipc_command
 from pyscrob.models import PlayerSnapshot, SettingKey
 from pyscrob.paths import data_dir, restrict_permissions
 
@@ -262,11 +263,10 @@ def _wait_for_daemon_ready(
         try:
             asyncio.run(send_ipc_command("status", timeout=0.5))
             return True, None
-        except DaemonNotRunningError:
-            time.sleep(DAEMON_POLL_STEP_SEC)
         except IpcError:
             time.sleep(DAEMON_POLL_STEP_SEC)
-    return proc.poll() is None, proc.poll()
+    exit_code = proc.poll()
+    return exit_code is None, exit_code
 
 
 def _print_restart_hint_if_running() -> None:
@@ -277,6 +277,12 @@ def _print_restart_hint_if_running() -> None:
 def _format_config(cfg: AppConfig, path: Path) -> str:
     allowed = ", ".join(cfg.players.allowed) if cfg.players.allowed else "(none)"
     ignored = ", ".join(cfg.players.ignored) if cfg.players.ignored else "(none)"
+    cleaning_fields = fields(cfg.cleaning)
+    width = max(len(f.name) for f in cleaning_fields)
+    cleaning_lines = [
+        f"  {f.name:<{width}} = {str(getattr(cfg.cleaning, f.name)).lower()}"
+        for f in cleaning_fields
+    ]
     return "\n".join(
         [
             f"Config file: {path}",
@@ -288,6 +294,8 @@ def _format_config(cfg: AppConfig, path: Path) -> str:
             f"  min_track_duration_sec = {cfg.scrobbling.min_track_duration_sec}",
             f"  threshold_percent      = {cfg.scrobbling.threshold_percent}",
             f"  max_threshold_sec      = {cfg.scrobbling.max_threshold_sec}",
+            "[cleaning]",
+            *cleaning_lines,
         ]
     )
 
@@ -353,6 +361,14 @@ def config_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+_PLAYER_LIST_ACTIONS: dict[str, tuple[Literal["allowed", "ignored"], bool, str]] = {
+    "allow": ("allowed", True, "Allowed player: {player} (allowed: {items})"),
+    "disallow": ("allowed", False, "Removed from allowed players: {player}"),
+    "ignore": ("ignored", True, "Ignored player: {player} (ignored: {items})"),
+    "unignore": ("ignored", False, "Removed from ignored players: {player}"),
+}
+
+
 def players_cmd(args: argparse.Namespace) -> int:
     from pyscrob.storage import Storage
 
@@ -369,24 +385,11 @@ def players_cmd(args: argparse.Namespace) -> int:
             print(f"Player mode set to: {cfg.players.mode.value}")
             _print_restart_hint_if_running()
             return 0
-        if action == "allow":
-            cfg = update_player_list("allowed", args.player, add=True)
-            print(f"Allowed player: {args.player.strip().lower()} (allowed: {', '.join(cfg.players.allowed)})")
-            _print_restart_hint_if_running()
-            return 0
-        if action == "disallow":
-            update_player_list("allowed", args.player, add=False)
-            print(f"Removed from allowed players: {args.player.strip().lower()}")
-            _print_restart_hint_if_running()
-            return 0
-        if action == "ignore":
-            cfg = update_player_list("ignored", args.player, add=True)
-            print(f"Ignored player: {args.player.strip().lower()} (ignored: {', '.join(cfg.players.ignored)})")
-            _print_restart_hint_if_running()
-            return 0
-        if action == "unignore":
-            update_player_list("ignored", args.player, add=False)
-            print(f"Removed from ignored players: {args.player.strip().lower()}")
+        if action in _PLAYER_LIST_ACTIONS:
+            list_name, add, template = _PLAYER_LIST_ACTIONS[action]
+            cfg = update_player_list(list_name, args.player, add=add)
+            items = ", ".join(getattr(cfg.players, list_name))
+            print(template.format(player=args.player.strip().lower(), items=items))
             _print_restart_hint_if_running()
             return 0
     except ConfigError as exc:
@@ -396,7 +399,7 @@ def players_cmd(args: argparse.Namespace) -> int:
 
 
 def _spawn_background_daemon(verbose: bool) -> int:
-    from pyscrob.backends import create_backend
+    from pyscrob.backends import ensure_platform_supported
     from pyscrob.daemon import DaemonConfigError, load_lastfm_credentials
     from pyscrob.storage import Storage
 
@@ -409,8 +412,7 @@ def _spawn_background_daemon(verbose: bool) -> int:
         app_cfg = load_config()
         with Storage() as storage:
             load_lastfm_credentials(storage)
-        # Validate platform backend support before spawning a detached child
-        create_backend(asyncio.Queue())
+        ensure_platform_supported()
     except (ConfigError, DaemonConfigError, NotImplementedError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

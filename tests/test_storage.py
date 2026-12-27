@@ -55,6 +55,9 @@ class TestStorage(unittest.TestCase):
             )
         )
 
+        counts = self.db.get_queue_counts()
+        self.assertEqual(counts, {"total_sent": 1, "pending": 1})
+
         stats = self.db.get_stats()
         self.assertEqual(stats["total_sent"], 1)
         self.assertEqual(stats["pending"], 1)

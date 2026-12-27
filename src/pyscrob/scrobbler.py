@@ -60,8 +60,6 @@ def ws_error_code(exc: pylast.WSError) -> int | None:
 
 def classify_scrobble_error(exc: Exception) -> FailureKind | None:
     """Classify a submission exception, or return None if it is an unexpected bug."""
-    if isinstance(exc, (pylast.NetworkError, pylast.MalformedResponseError, OSError, TimeoutError)):
-        return FailureKind.TRANSIENT
     if isinstance(exc, pylast.WSError):
         code = ws_error_code(exc)
         if code in TRANSIENT_WS_CODES:
@@ -69,7 +67,7 @@ def classify_scrobble_error(exc: Exception) -> FailureKind | None:
         if code in AUTH_WS_CODES:
             return FailureKind.AUTH
         return FailureKind.PERMANENT
-    if isinstance(exc, pylast.PyLastError):
+    if isinstance(exc, HANDLED_SCROBBLE_ERRORS):
         return FailureKind.TRANSIENT
     return None
 

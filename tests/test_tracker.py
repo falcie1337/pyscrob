@@ -124,7 +124,7 @@ class TestScrobbleTracker(unittest.TestCase):
 
     def test_transform_returning_none_skips_track(self) -> None:
         tracker = ScrobbleTracker(
-            transform=lambda t: None if "Ad" in t.title else t,
+            transform=lambda t, _player: None if "Ad" in t.title else t,
             clock=self.clock,
             wall_clock=lambda: 1700000000,
         )
@@ -295,7 +295,7 @@ class TestScrobbleTracker(unittest.TestCase):
         wall_time = [1700000000]
         transform_calls = 0
 
-        def counting_transform(track: Track) -> Track:
+        def counting_transform(track: Track, _player: str) -> Track:
             nonlocal transform_calls
             transform_calls += 1
             return Track(

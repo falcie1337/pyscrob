@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
 from pyscrob.paths import config_dir
+from pyscrob.processor import DEFAULT_CLEANING_RULES, CleaningRules
 from pyscrob.tracker import (
     DEFAULT_SCROBBLE_RULES,
     DEFAULT_THRESHOLD_PERCENT,
@@ -36,6 +37,21 @@ min_track_duration_sec = {MIN_TRACK_DURATION_SEC}
 threshold_percent = {DEFAULT_THRESHOLD_PERCENT}
 # Maximum delay (in seconds) before scrobbling long tracks (default: {MAX_SCROBBLE_THRESHOLD_SEC} = 4 minutes).
 max_threshold_sec = {MAX_SCROBBLE_THRESHOLD_SEC}
+
+[cleaning]
+# Keep only the first credited artist when the OS/player provides a multi-artist list.
+# Safe for artists containing commas (e.g. "Tyler, The Creator", "Black Country, New Road").
+first_artist_only = {str(DEFAULT_CLEANING_RULES.first_artist_only).lower()}
+# Clean YouTube / YouTube Music noise ("- Topic", "(Official Video)", "Artist - Title" splits).
+parse_youtube = {str(DEFAULT_CLEANING_RULES.parse_youtube).lower()}
+# Strip trailing remaster markers (e.g. "- Remastered", "(2011 Remaster)").
+strip_remastered = {str(DEFAULT_CLEANING_RULES.strip_remastered).lower()}
+# Strip trailing release type tags (e.g. "- Single", "- EP").
+strip_release_type = {str(DEFAULT_CLEANING_RULES.strip_release_type).lower()}
+# Strip trailing edition tags (e.g. "(Deluxe Edition)", "(20th Anniversary)").
+strip_edition = {str(DEFAULT_CLEANING_RULES.strip_edition).lower()}
+# Strip trailing content tags (e.g. "[Explicit]", "[Clean]").
+strip_explicit = {str(DEFAULT_CLEANING_RULES.strip_explicit).lower()}
 """
 
 
@@ -62,11 +78,11 @@ class PlayersConfig:
     allowed: tuple[str, ...] = ()
     ignored: tuple[str, ...] = ()
 
-    def to_backend_filters(self) -> tuple[set[str] | None, set[str] | None]:
+    def to_backend_filters(self) -> tuple[frozenset[str] | None, frozenset[str] | None]:
         """Translate config into `(allowed_players, ignored_players)` for MediaBackend."""
         if self.mode is PlayerMode.WHITELIST:
-            return set(self.allowed), None
-        return None, set(self.ignored)
+            return frozenset(self.allowed), None
+        return None, frozenset(self.ignored)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +91,7 @@ class AppConfig:
 
     players: PlayersConfig = PlayersConfig()
     scrobbling: ScrobbleRules = DEFAULT_SCROBBLE_RULES
+    cleaning: CleaningRules = DEFAULT_CLEANING_RULES
 
 
 def config_path(base_dir: Path | None = None) -> Path:
@@ -98,22 +115,59 @@ def _parse_number(value: Any, *, field_name: str) -> float:
     return float(value)
 
 
+def _parse_bool(value: Any, *, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"'{field_name}' must be a boolean, got {type(value).__name__}.")
+    return value
+
+
+def _parse_cli_bool(raw_value: str, *, key: str) -> bool:
+    normalized = raw_value.strip().lower()
+    if normalized in {"true", "yes", "on", "1"}:
+        return True
+    if normalized in {"false", "no", "off", "0"}:
+        return False
+    raise ConfigError(
+        f"Value for '{key}' must be a boolean (true/false, yes/no, on/off, 1/0), got '{raw_value}'."
+    )
+
+
+def _parse_cli_number(raw_value: str, *, key: str) -> float:
+    try:
+        return float(raw_value)
+    except ValueError as exc:
+        raise ConfigError(f"Value for '{key}' must be a number, got '{raw_value}'.") from exc
+
+
 def _parse_player_list(value: Any, *, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ConfigError(f"'{field_name}' must be a list of player name strings.")
-    seen: dict[str, None] = {}
-    for item in value:
-        normalized = item.strip().lower()
-        if normalized:
-            seen[normalized] = None
-    return tuple(seen.keys())
+    return tuple(dict.fromkeys(norm for item in value if (norm := item.strip().lower())))
 
 
-def _parse_config_dict(raw: dict[str, Any]) -> AppConfig:
-    players_raw = raw.get("players", {})
-    if not isinstance(players_raw, dict):
-        raise ConfigError("'[players]' section must be a TOML table.")
+_CLEANING_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(CleaningRules))
+_CLEANING_KEYS = frozenset(_CLEANING_FIELDS)
+_KNOWN_SECTIONS = frozenset({"players", "scrobbling", "cleaning"})
+_PLAYERS_KEYS = frozenset({"mode", "allowed", "ignored"})
+_SCROBBLING_KEYS = frozenset({"min_track_duration_sec", "threshold_percent", "max_threshold_sec"})
 
+
+def _validate_table(
+    raw: dict[str, Any],
+    section: str,
+    allowed_keys: frozenset[str],
+) -> dict[str, Any]:
+    table = raw.get(section, {})
+    if not isinstance(table, dict):
+        raise ConfigError(f"'[{section}]' section must be a TOML table.")
+    unknown = sorted(set(table) - allowed_keys)
+    if unknown:
+        raise ConfigError(f"Unknown key(s) in '[{section}]': {', '.join(unknown)}.")
+    return table
+
+
+def _parse_players(raw: dict[str, Any]) -> PlayersConfig:
+    players_raw = _validate_table(raw, "players", _PLAYERS_KEYS)
     mode_raw = players_raw.get("mode", PlayerMode.WHITELIST.value)
     if not isinstance(mode_raw, str):
         raise ConfigError("'players.mode' must be 'whitelist' or 'blacklist'.")
@@ -126,12 +180,11 @@ def _parse_config_dict(raw: dict[str, Any]) -> AppConfig:
 
     allowed = _parse_player_list(players_raw.get("allowed", []), field_name="players.allowed")
     ignored = _parse_player_list(players_raw.get("ignored", []), field_name="players.ignored")
-    players = PlayersConfig(mode=mode, allowed=allowed, ignored=ignored)
+    return PlayersConfig(mode=mode, allowed=allowed, ignored=ignored)
 
-    scrob_raw = raw.get("scrobbling", {})
-    if not isinstance(scrob_raw, dict):
-        raise ConfigError("'[scrobbling]' section must be a TOML table.")
 
+def _parse_scrobbling(raw: dict[str, Any]) -> ScrobbleRules:
+    scrob_raw = _validate_table(raw, "scrobbling", _SCROBBLING_KEYS)
     min_dur = _parse_number(
         scrob_raw.get("min_track_duration_sec", MIN_TRACK_DURATION_SEC),
         field_name="scrobbling.min_track_duration_sec",
@@ -153,12 +206,34 @@ def _parse_config_dict(raw: dict[str, Any]) -> AppConfig:
     if max_sec <= 0.0:
         raise ConfigError("'scrobbling.max_threshold_sec' must be > 0.")
 
-    scrobbling = ScrobbleRules(
+    return ScrobbleRules(
         min_track_duration_sec=min_dur,
         threshold_percent=percent,
         max_threshold_sec=max_sec,
     )
-    return AppConfig(players=players, scrobbling=scrobbling)
+
+
+def _parse_cleaning(raw: dict[str, Any]) -> CleaningRules:
+    cleaning_raw = _validate_table(raw, "cleaning", _CLEANING_KEYS)
+    values = {
+        name: _parse_bool(
+            cleaning_raw.get(name, getattr(DEFAULT_CLEANING_RULES, name)),
+            field_name=f"cleaning.{name}",
+        )
+        for name in _CLEANING_FIELDS
+    }
+    return CleaningRules(**values)
+
+
+def _parse_config_dict(raw: dict[str, Any]) -> AppConfig:
+    unknown_sections = sorted(set(raw) - _KNOWN_SECTIONS)
+    if unknown_sections:
+        raise ConfigError(f"Unknown config section(s): {', '.join(unknown_sections)}.")
+    return AppConfig(
+        players=_parse_players(raw),
+        scrobbling=_parse_scrobbling(raw),
+        cleaning=_parse_cleaning(raw),
+    )
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -191,7 +266,7 @@ def _mutate_toml(path: Path | None, mutator: Callable[[Any, Any], None]) -> AppC
 
     try:
         doc = tomlkit.parse(target.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         raise ConfigError(f"Failed to parse {target}: {exc}") from exc
 
     mutator(tomlkit, doc)
@@ -208,28 +283,35 @@ def _ensure_table(tomlkit: Any, doc: Any, name: str) -> Any:
     return doc[name]
 
 
-SETTABLE_KEYS = (
-    "players.mode",
-    "scrobbling.min_track_duration_sec",
-    "scrobbling.threshold_percent",
-    "scrobbling.max_threshold_sec",
-)
+_KEY_PARSERS: dict[str, Callable[[str], Any]] = {
+    "players.mode": lambda raw: raw.strip().lower(),
+    "scrobbling.min_track_duration_sec": lambda raw: _parse_cli_number(
+        raw, key="scrobbling.min_track_duration_sec"
+    ),
+    "scrobbling.threshold_percent": lambda raw: _parse_cli_number(
+        raw, key="scrobbling.threshold_percent"
+    ),
+    "scrobbling.max_threshold_sec": lambda raw: _parse_cli_number(
+        raw, key="scrobbling.max_threshold_sec"
+    ),
+    **{
+        f"cleaning.{name}": (lambda raw, _k=f"cleaning.{name}": _parse_cli_bool(raw, key=_k))
+        for name in _CLEANING_FIELDS
+    },
+}
+
+SETTABLE_KEYS: tuple[str, ...] = tuple(_KEY_PARSERS)
 
 
 def set_config_value(key: str, raw_value: str, path: Path | None = None) -> AppConfig:
     """Update a single scalar setting in config.toml via optional tomlkit."""
-    if key not in SETTABLE_KEYS:
+    parser = _KEY_PARSERS.get(key)
+    if parser is None:
         allowed_keys = ", ".join(SETTABLE_KEYS)
         raise ConfigError(f"Unknown setting '{key}'. Supported keys: {allowed_keys}")
 
     section, field = key.split(".", maxsplit=1)
-    if key == "players.mode":
-        parsed_value: Any = raw_value.strip().lower()
-    else:
-        try:
-            parsed_value = float(raw_value)
-        except ValueError as exc:
-            raise ConfigError(f"Value for '{key}' must be a number, got '{raw_value}'.") from exc
+    parsed_value = parser(raw_value)
 
     def _apply(tomlkit: Any, doc: Any) -> None:
         table = _ensure_table(tomlkit, doc, section)

@@ -15,6 +15,7 @@ from pyscrob.ipc import (
     DaemonAlreadyRunningError,
     DaemonNotRunningError,
     IpcCommandError,
+    IpcError,
     IpcServer,
     send_ipc_command,
 )
@@ -91,6 +92,49 @@ class TestIpcTcpTransport(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(DaemonNotRunningError):
                 await send_ipc_command("status", runtime_path=Path(tmp), transport="tcp")
+
+    async def test_mid_request_disconnect_and_timeout_raise_ipc_error(self) -> None:
+        async def drop_connection(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        release_hang = asyncio.Event()
+
+        async def hang_connection(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await release_hang.wait()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        for label, handler, timeout in (
+            ("disconnect", drop_connection, 1.0),
+            ("timeout", hang_connection, 0.05),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                runtime = Path(tmp)
+                srv = await asyncio.start_server(handler, host="127.0.0.1", port=0)
+                port = srv.sockets[0].getsockname()[1]
+                (runtime / TCP_META_FILENAME).write_text(
+                    json.dumps({"host": "127.0.0.1", "port": port, "token": "t"}),
+                    encoding="utf-8",
+                )
+                try:
+                    with self.assertRaises(IpcError):
+                        await send_ipc_command(
+                            "status",
+                            runtime_path=runtime,
+                            transport="tcp",
+                            timeout=timeout,
+                        )
+                finally:
+                    release_hang.set()
+                    srv.close()
+                    await srv.wait_closed()
 
 
 @unittest.skipIf(sys.platform == "win32", "Unix domain sockets are POSIX-only")

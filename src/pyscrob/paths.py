@@ -18,7 +18,7 @@ def _macos_app_support_dir() -> Path:
 
 
 def config_dir() -> Path:
-    """User-authored config directory (config.py)."""
+    """User-authored config directory (config.toml)."""
     if sys.platform == "win32":
         return _env_or_home("APPDATA", "AppData", "Roaming")
     if sys.platform == "darwin":
@@ -36,7 +36,7 @@ def data_dir() -> Path:
 
 
 def runtime_dir() -> Path:
-    """Ephemeral per-user runtime directory (daemon.json with TCP port + token)."""
+    """Ephemeral per-user runtime directory (daemon.sock / daemon.json)."""
     if sys.platform != "win32" and (xdg_runtime := os.environ.get("XDG_RUNTIME_DIR")):
         return Path(xdg_runtime) / APP_NAME
     return data_dir()

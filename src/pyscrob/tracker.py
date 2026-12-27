@@ -145,12 +145,15 @@ class TrackerResult:
     scrobbles: list[ScrobbleRecord] = field(default_factory=list)
 
 
+TrackTransform = Callable[[Track, str], Track | None]
+
+
 class ScrobbleTracker:
     """Consumes PlayerSnapshots and decides when to update Now Playing or queue a scrobble."""
 
     def __init__(
         self,
-        transform: Callable[[Track], Track | None] | None = None,
+        transform: TrackTransform | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], int] = _default_wall_clock,
         rules: ScrobbleRules = DEFAULT_SCROBBLE_RULES,
@@ -278,7 +281,7 @@ class ScrobbleTracker:
         if existing is not None and (record := existing.finalize(now, self._rules)) is not None:
             result.scrobbles.append(record)
 
-        cleaned = self._apply_transform(track)
+        cleaned = self._apply_transform(track, snapshot.player_name)
         session = PlaySession(
             player_name=snapshot.player_name,
             source_id=snapshot.source_id,
@@ -307,7 +310,7 @@ class ScrobbleTracker:
         if emit_now_playing and not session.skipped:
             result.now_playing = session.track
 
-    def _apply_transform(self, track: Track) -> Track | None:
+    def _apply_transform(self, track: Track, player_name: str) -> Track | None:
         if self._transform is None:
             return track
-        return self._transform(track)
+        return self._transform(track, player_name)

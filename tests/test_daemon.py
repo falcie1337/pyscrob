@@ -13,11 +13,11 @@ from pyscrob.daemon import (
     DaemonConfig,
     DaemonConfigError,
     ScrobbleDaemon,
-    apply_saved_edit_rules,
     load_lastfm_credentials,
 )
 from pyscrob.ipc import IpcCommandError, IpcServer, send_ipc_command
 from pyscrob.models import PlaybackStatus, PlayerSnapshot, ScrobbleRecord, SettingKey, Track
+from pyscrob.processor import DEFAULT_CLEANING_RULES, CleaningRules, TrackProcessor
 from pyscrob.storage import Storage
 from pyscrob.tracker import ScrobbleRules, ScrobbleTracker
 
@@ -140,9 +140,10 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
         client: FakeDaemonClient,
         *,
         tick_interval_sec: float = 0.01,
+        cleaning: CleaningRules = DEFAULT_CLEANING_RULES,
     ) -> ScrobbleDaemon:
         tracker = ScrobbleTracker(
-            transform=lambda track: apply_saved_edit_rules(self.db, track),
+            transform=TrackProcessor(cleaning=cleaning, edit_lookup=self.db.find_edit_rule),
             clock=self.clock,
             wall_clock=lambda: 1700000000,
         )
@@ -152,7 +153,7 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
             store=self.db,
             client=client,
             tracker=tracker,
-            config=DaemonConfig(tick_interval_sec=tick_interval_sec),
+            config=DaemonConfig(tick_interval_sec=tick_interval_sec, cleaning=cleaning),
         )
 
     async def test_full_pipeline_now_playing_threshold_scrobble_and_clean_shutdown(self) -> None:
@@ -323,7 +324,7 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
     async def test_ipc_commands_status_edit_love_skip_and_stop(self) -> None:
         client = FakeDaemonClient()
         daemon = self._make_daemon(client)
-        song = Track(artist="Deftones", title="Change - Remastered", duration_sec=300.0)
+        song = Track(artist="Deftones", title="Change (Acoustic)", duration_sec=300.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp)
@@ -352,7 +353,7 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
             self.clock.advance(45.0)
 
             active_status = await send_ipc_command("status", runtime_path=runtime, transport="tcp")
-            self.assertEqual(active_status["active"]["title"], "Change - Remastered")
+            self.assertEqual(active_status["active"]["title"], "Change (Acoustic)")
             self.assertEqual(active_status["active"]["elapsed_sec"], 45.0)
             self.assertEqual(active_status["active"]["threshold_sec"], 150.0)
 
@@ -374,7 +375,7 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
             self.assertEqual(client.now_playing[-1].title, "Change (In the House of Flies)")
             self.assertEqual(client.now_playing[-1].album_artist, "Deftones")
-            saved_rule = self.db.find_edit_rule("Deftones", "Change - Remastered")
+            saved_rule = self.db.find_edit_rule("Deftones", "Change (Acoustic)")
             self.assertIsNotNone(saved_rule)
             assert saved_rule is not None
             self.assertEqual(saved_rule["title"], "Change (In the House of Flies)")
@@ -434,6 +435,85 @@ class TestScrobbleDaemon(unittest.IsolatedAsyncioTestCase):
         daemon.tracker.handle_snapshot(PlayerSnapshot("mpv", "src-mpv", PlaybackStatus.PLAYING, song))
         status = await daemon.handle_command("status", {})
         self.assertEqual(status["active"]["threshold_sec"], 120.0)
+
+    async def test_default_processor_cleans_tracks_and_respects_saved_edit_precedence(self) -> None:
+        client = FakeDaemonClient()
+        daemon = self._make_daemon(client, cleaning=CleaningRules(first_artist_only=True))
+
+        # 1. Multi-artist + dirty title/album gets cleaned for both Now Playing and scrobble
+        multi = Track(
+            artist="Artist One, Artist Two",
+            title="Track Name - 2011 Remaster [Explicit]",
+            album="Great Album (Deluxe Edition)",
+            album_artist="Artist One, Artist Two",
+            duration_sec=200.0,
+            artists=("Artist One", "Artist Two"),
+            album_artists=("Artist One", "Artist Two"),
+        )
+        run_task = asyncio.create_task(daemon.run())
+        self.backend.emit(PlayerSnapshot("spotify", "src-sp", PlaybackStatus.PLAYING, multi))
+        await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+        self.assertEqual(client.now_playing[-1].artist, "Artist One")
+        self.assertEqual(client.now_playing[-1].album_artist, "Artist One")
+        self.assertEqual(client.now_playing[-1].title, "Track Name")
+        self.assertEqual(client.now_playing[-1].album, "Great Album")
+
+        self.clock.advance(110.0)
+        await asyncio.wait_for(client.batch_sent.wait(), timeout=1.0)
+        self.assertEqual(client.scrobbled[-1].track.artist, "Artist One")
+        self.assertEqual(client.scrobbled[-1].track.title, "Track Name")
+
+        # 2. Single artist containing a comma stays intact
+        client.now_playing_called.clear()
+        tyler = Track(
+            artist="Tyler, The Creator",
+            title="EARFQUAKE [Explicit]",
+            album="IGOR",
+            album_artist="Tyler, The Creator",
+            duration_sec=190.0,
+            artists=("Tyler, The Creator",),
+            album_artists=("Tyler, The Creator",),
+        )
+        self.backend.emit(PlayerSnapshot("spotify", "src-sp", PlaybackStatus.PLAYING, tyler))
+        await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+        self.assertEqual(client.now_playing[-1].artist, "Tyler, The Creator")
+        self.assertEqual(client.now_playing[-1].title, "EARFQUAKE")
+
+        # 3. Saved edit rule keyed on raw_track overrides only specified fields
+        self.db.save_edit_rule(
+            "Tyler, The Creator",
+            "NMW - Remastered",
+            new_title="NEW MAGIC WAND",
+        )
+        client.now_playing_called.clear()
+        raw_override = Track(
+            artist="Tyler, The Creator",
+            title="NMW - Remastered",
+            album="IGOR (Deluxe Edition)",
+            duration_sec=195.0,
+            artists=("Tyler, The Creator",),
+        )
+        self.backend.emit(PlayerSnapshot("spotify", "src-sp", PlaybackStatus.PLAYING, raw_override))
+        await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+        self.assertEqual(client.now_playing[-1].title, "NEW MAGIC WAND")
+        self.assertEqual(client.now_playing[-1].album, "IGOR")
+
+        # 4. YouTube video from firefox splits Artist - Title and strips video noise
+        client.now_playing_called.clear()
+        yt = Track(
+            artist="DeftonesVEVO",
+            title="Deftones - Digital Bath (Official Music Video)",
+            album="",
+            duration_sec=255.0,
+            artists=("DeftonesVEVO",),
+        )
+        self.backend.emit(PlayerSnapshot("firefox", "src-ff", PlaybackStatus.PLAYING, yt))
+        await asyncio.wait_for(client.now_playing_called.wait(), timeout=1.0)
+        self.assertEqual(client.now_playing[-1].artist, "Deftones")
+        self.assertEqual(client.now_playing[-1].title, "Digital Bath")
+
+        daemon.request_stop()
+        await asyncio.wait_for(run_task, timeout=1.0)
 
 
 if __name__ == "__main__":

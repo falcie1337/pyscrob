@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from typing import Any, Self
 
@@ -25,6 +26,21 @@ RESTART_MIN_DROP_SEC = 10.0          # minimum backward jump for standard tracks
 RESTART_DURATION_DROP_RATIO = 0.75   # Pano-style: backward jump > 75% of track duration
 
 _MPRIS_STATUS_MAP: dict[str, PlaybackStatus] = {s.value: s for s in PlaybackStatus}
+_WATCHED_PROPS = frozenset({"PlaybackStatus", "Metadata", "Position"})
+
+
+class _TrackFormat:
+    """Lazy log formatter avoiding string allocations when DEBUG logging is disabled."""
+
+    __slots__ = ("_track",)
+
+    def __init__(self, track: Track | None) -> None:
+        self._track = track
+
+    def __str__(self) -> str:
+        if self._track is None:
+            return "(no track)"
+        return f"{self._track.artist} - {self._track.title}"
 
 
 def is_track_restart(prev_pos: float, new_pos: float, duration_sec: float) -> bool:
@@ -76,12 +92,12 @@ def _usec_to_sec(raw: Any) -> float:
     return 0.0
 
 
-def _parse_artist(raw_artist: Any) -> str:
+def _parse_artist_list(raw_artist: Any) -> tuple[str, ...]:
     if isinstance(raw_artist, list):
-        return ", ".join(name for item in raw_artist if (name := str(item).strip()))
-    if raw_artist is not None:
-        return str(raw_artist).strip()
-    return ""
+        return tuple(name for item in raw_artist if (name := str(item).strip()))
+    if raw_artist is not None and (name := str(raw_artist).strip()):
+        return (name,)
+    return ()
 
 
 def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
@@ -89,13 +105,18 @@ def parse_metadata(raw_metadata: dict[str, Any] | None) -> Track | None:
     if not raw_metadata:
         return None
 
+    artists = _parse_artist_list(_get_unwrapped(raw_metadata, "xesam:artist"))
+    album_artists = _parse_artist_list(_get_unwrapped(raw_metadata, "xesam:albumArtist"))
     track = Track(
-        artist=_parse_artist(_get_unwrapped(raw_metadata, "xesam:artist")),
+        artist=", ".join(artists),
         title=str(_get_unwrapped(raw_metadata, "xesam:title") or "").strip(),
         album=str(_get_unwrapped(raw_metadata, "xesam:album") or "").strip(),
-        album_artist=_parse_artist(_get_unwrapped(raw_metadata, "xesam:albumArtist")),
+        album_artist=", ".join(album_artists),
         duration_sec=_usec_to_sec(_get_unwrapped(raw_metadata, "mpris:length")),
         source_track_id=str(_get_unwrapped(raw_metadata, "mpris:trackid") or ""),
+        artists=artists,
+        album_artists=album_artists,
+        url=str(_get_unwrapped(raw_metadata, "xesam:url") or "").strip(),
     )
     return track if track.is_scrobbleable_metadata else None
 
@@ -106,8 +127,8 @@ class MprisBackend:
     def __init__(
         self,
         queue: asyncio.Queue[PlayerSnapshot],
-        allowed_players: set[str] | None = None,
-        ignored_players: set[str] | None = None,
+        allowed_players: AbstractSet[str] | None = None,
+        ignored_players: AbstractSet[str] | None = None,
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
         on_player_seen: Callable[[str], None] | None = None,
     ) -> None:
@@ -169,9 +190,9 @@ class MprisBackend:
         dbus_iface.on_name_owner_changed(self._on_name_owner_changed)
 
         names: list[str] = await dbus_iface.call_list_names()
-        for name in names:
-            if name.startswith(MPRIS_PREFIX):
-                await self._attach_player(name)
+        mpris_names = [name for name in names if name.startswith(MPRIS_PREFIX)]
+        if mpris_names:
+            await asyncio.gather(*(self._attach_player(name) for name in mpris_names))
 
         if self._poll_interval_sec > 0:
             self._spawn_task(self._poll_loop())
@@ -185,12 +206,8 @@ class MprisBackend:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
 
-        for props_iface, callback in self._callbacks.values():
-            props_iface.off_properties_changed(callback)
-        self._callbacks.clear()
-        for player_iface, seek_cb in self._seek_callbacks.values():
-            player_iface.off_seeked(seek_cb)
-        self._seek_callbacks.clear()
+        for bus_name in list(self._callbacks.keys() | self._seek_callbacks.keys()):
+            self._unsubscribe_player(bus_name)
         self._last_positions.clear()
         self._attaching.clear()
         self._snapshots.clear()
@@ -224,8 +241,9 @@ class MprisBackend:
         """Reconcile attached players periodically in case a player drops PropertiesChanged."""
         while True:
             await asyncio.sleep(self._poll_interval_sec)
-            for bus_name in list(self._callbacks):
-                await self._refresh_player(bus_name)
+            bus_names = list(self._callbacks)
+            if bus_names:
+                await asyncio.gather(*(self._refresh_player(name) for name in bus_names))
 
     async def _refresh_player(self, bus_name: str) -> None:
         entry = self._callbacks.get(bus_name)
@@ -360,7 +378,7 @@ class MprisBackend:
             player_name,
             bus_name,
             snapshot.status.value,
-            f"{snapshot.track.artist} - {snapshot.track.title}" if snapshot.track else "(no track)",
+            _TrackFormat(snapshot.track),
         )
 
     def _apply_state_update(
@@ -402,7 +420,7 @@ class MprisBackend:
             source,
             snapshot.player_name,
             snapshot.status.value,
-            f"{snapshot.track.artist} - {snapshot.track.title}" if snapshot.track else "(no track)",
+            _TrackFormat(snapshot.track),
         )
         self.queue.put_nowait(snapshot)
         return True
@@ -420,21 +438,18 @@ class MprisBackend:
             and current.track is not None
             and is_track_restart(prev_pos, new_pos, current.track.duration_sec)
         ):
-            updated = replace(current, position_sec=new_pos, restarted=False)
-            self._snapshots[bus_name] = updated
             log.debug(
-                "MPRIS repeat/restart (%s) [%s]: %.1fs -> %.1fs | %s - %s",
+                "MPRIS repeat/restart (%s) [%s]: %.1fs -> %.1fs | %s",
                 source,
-                updated.player_name,
+                current.player_name,
                 prev_pos,
                 new_pos,
-                current.track.artist,
-                current.track.title,
+                _TrackFormat(current.track),
             )
-            self.queue.put_nowait(replace(updated, restarted=True))
+            self.queue.put_nowait(replace(current, position_sec=new_pos, restarted=True))
 
     def _handle_properties_changed(self, bus_name: str, changed: dict[str, Variant]) -> None:
-        if "PlaybackStatus" not in changed and "Metadata" not in changed and "Position" not in changed:
+        if not (_WATCHED_PROPS & changed.keys()):
             return
         current = self._snapshots.get(bus_name)
         if current is None:
@@ -464,11 +479,7 @@ class MprisBackend:
         if not state_changed and new_pos is not None:
             self._handle_position_update(bus_name, new_pos, source="signal")
 
-    def _detach_player(self, bus_name: str) -> None:
-        # Removing the version entry invalidates any in-flight attach/refresh without leaking keys
-        self._versions.pop(bus_name, None)
-        self._attaching.pop(bus_name, None)
-        self._last_positions.pop(bus_name, None)
+    def _unsubscribe_player(self, bus_name: str) -> None:
         entry = self._callbacks.pop(bus_name, None)
         if entry is not None:
             props_iface, callback = entry
@@ -478,6 +489,13 @@ class MprisBackend:
         if seek_entry is not None:
             player_iface, seek_cb = seek_entry
             player_iface.off_seeked(seek_cb)
+
+    def _detach_player(self, bus_name: str) -> None:
+        # Removing the version entry invalidates any in-flight attach/refresh without leaking keys
+        self._versions.pop(bus_name, None)
+        self._attaching.pop(bus_name, None)
+        self._last_positions.pop(bus_name, None)
+        self._unsubscribe_player(bus_name)
 
         previous = self._snapshots.pop(bus_name, None)
         if previous is not None:

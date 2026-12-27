@@ -61,6 +61,7 @@ class TestMprisParsing(unittest.TestCase):
             "xesam:title": Variant("s", " Digital Bath "),
             "xesam:album": Variant("s", " White Pony "),
             "xesam:albumArtist": Variant("as", [" Deftones "]),
+            "xesam:url": Variant("s", " https://www.youtube.com/watch?v=abc "),
             "mpris:length": Variant("x", 255_000_000),
             "mpris:trackid": Variant("o", "/track/1"),
         }
@@ -74,8 +75,20 @@ class TestMprisParsing(unittest.TestCase):
                 album_artist="Deftones",
                 duration_sec=255.0,
                 source_track_id="/track/1",
+                artists=("Deftones", "Chino Moreno"),
+                album_artists=("Deftones",),
+                url="https://www.youtube.com/watch?v=abc",
             ),
         )
+
+        # Single-element MPRIS lists preserve commas inside artist names
+        for name in ("Tyler, The Creator", "Black Country, New Road"):
+            with self.subTest(artist=name):
+                single = parse_metadata({"xesam:artist": Variant("as", [name]), "xesam:title": "Song"})
+                self.assertIsNotNone(single)
+                assert single is not None
+                self.assertEqual(single.artist, name)
+                self.assertEqual(single.artists, (name,))
 
     def test_parse_metadata_rejects_incomplete_and_sanitizes_duration(self) -> None:
         self.assertIsNone(parse_metadata(None))
@@ -255,7 +268,12 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
         backend = MprisBackend(queue)
         bus_name = "org.mpris.MediaPlayer2.spotify"
-        song1 = Track(artist="Crush 40", title="Open Your Heart", duration_sec=313.0)
+        song1 = Track(
+            artist="Crush 40",
+            title="Open Your Heart",
+            duration_sec=313.0,
+            artists=("Crush 40",),
+        )
         backend._snapshots[bus_name] = PlayerSnapshot(
             player_name="spotify",
             source_id=bus_name,
@@ -557,7 +575,12 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
         backend = MprisBackend(queue)
         bus_name = "org.mpris.MediaPlayer2.soloist"
-        song = Track(artist="Crush 40", title="Open Your Heart", duration_sec=313.0)
+        song = Track(
+            artist="Crush 40",
+            title="Open Your Heart",
+            duration_sec=313.0,
+            artists=("Crush 40",),
+        )
         backend._snapshots[bus_name] = PlayerSnapshot(
             player_name="soloist",
             source_id=bus_name,
@@ -623,7 +646,12 @@ class TestMprisBackendState(unittest.IsolatedAsyncioTestCase):
         queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
         backend = MprisBackend(queue)
         bus_name = "org.mpris.MediaPlayer2.soloist"
-        song = Track(artist="Crush 40", title="Open Your Heart", duration_sec=180.0)
+        song = Track(
+            artist="Crush 40",
+            title="Open Your Heart",
+            duration_sec=180.0,
+            artists=("Crush 40",),
+        )
         backend._snapshots[bus_name] = PlayerSnapshot(
             player_name="soloist",
             source_id=bus_name,

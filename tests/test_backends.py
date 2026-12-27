@@ -4,7 +4,7 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from pyscrob.backends import create_backend
+from pyscrob.backends import create_backend, ensure_platform_supported, is_platform_supported
 from pyscrob.models import PlayerSnapshot
 
 
@@ -21,6 +21,8 @@ class TestCreateBackend(unittest.TestCase):
             patch("pyscrob.backends.sys.platform", "linux"),
             patch.dict(sys.modules, {"pyscrob.backends.mpris": fake_mpris_mod}),
         ):
+            self.assertTrue(is_platform_supported())
+            ensure_platform_supported()
             backend = create_backend(
                 queue,
                 allowed_players={"Spotify", "MPV"},
@@ -40,6 +42,9 @@ class TestCreateBackend(unittest.TestCase):
         queue: asyncio.Queue[PlayerSnapshot] = asyncio.Queue()
         for platform in ("win32", "darwin"):
             with self.subTest(platform=platform), patch("pyscrob.backends.sys.platform", platform):
+                self.assertFalse(is_platform_supported())
+                with self.assertRaises(NotImplementedError):
+                    ensure_platform_supported()
                 with self.assertRaises(NotImplementedError):
                     create_backend(queue)
 
